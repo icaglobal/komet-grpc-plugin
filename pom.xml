@@ -76,6 +76,10 @@
         <nid-check.report>error</nid-check.report>
         <nid-check.allow>dev.ikm.tinkar.provider.grpc.</nid-check.allow>
         <javac.maxwarns>10000</javac.maxwarns>
+        <!-- The test JVMs route java.util.logging to log4j, so Lucene's notices are logged, not
+             printed on stderr, and raise Lucene's Vector API limit to Java 27, which it otherwise
+             warns about. Drop the second when a Lucene release supports Java 27. -->
+        <argLine>-Djava.util.logging.manager=org.apache.logging.log4j.jul.LogManager -Dlog4j.jul.LoggerAdapter=org.apache.logging.log4j.jul.CoreLoggerAdapter -Dorg.apache.lucene.vectorization.upperJavaFeatureVersion=27</argLine>
     </properties>
 
     <dependencyManagement>
@@ -283,6 +287,11 @@
         <dependency>
             <groupId>dev.ikm.tinkar</groupId>
             <artifactId>test-logging</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-jul</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
