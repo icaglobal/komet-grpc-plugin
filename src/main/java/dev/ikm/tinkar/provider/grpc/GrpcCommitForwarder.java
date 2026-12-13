@@ -67,8 +67,9 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
      * Transactions that seed client-local scaffolding and are never forwarded.
      *
      * <p>Each is written at startup by a named seeder — {@code PatternDefinitionSeeder}
-     * (komet/knowledge-layout), {@code ComplexClauseBootstrap} (complex-clause-plugin) and
-     * {@code NarratorIdentity} (komet-claude-plugin) — to make the client's own store usable.
+     * (komet/knowledge-layout) and {@code NarratorIdentity} (komet-claude-plugin) — to make the
+     * client's own store usable. The clause editor had a seeder here too; its terms are the
+     * starter set's since IKE-Network/ike-issues#1468, and it writes none at startup.
      * Against a local datastore that is a one-off: the seed persists, {@code isPresent()} finds
      * it next launch, and the seeder does nothing. In gRPC mode neither half holds. The client
      * store is ephemeral, so the seeder runs every launch; and
@@ -83,7 +84,6 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
      */
     private static final Set<String> CLIENT_LOCAL_TRANSACTIONS = Set.of(
             "Seed pattern-definition patterns",
-            "complex-clause-bootstrap",
             "komet-narrator-identity-seed");
 
     /** Transaction names already reported as skipped, so the log says it once rather than per commit. */
