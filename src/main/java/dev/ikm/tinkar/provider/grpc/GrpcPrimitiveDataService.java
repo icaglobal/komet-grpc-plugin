@@ -353,7 +353,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
             myFuture.complete(result);
             return result;
         } catch (Exception e) {
-            LOG.warn("gRPC fallback failed for nid {}: {}", nid, e.getMessage());
+            LOG.warn("gRPC fallback failed for nid {} {}: {}", nid, uuids, e.getMessage());
             myFuture.completeExceptionally(e);
             return null;
         } finally {
@@ -564,8 +564,15 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
             try {
                 var response = GrpcSearchClient.get().listPatterns();
                 if (response.getSuccess()) {
-                    store(response.getEntitiesList(), false);
-                    for (dev.ikm.tinkar.schema.TinkarMsg msg : response.getEntitiesList()) {
+                    // The server's copies of Komet's own pattern-definition patterns are left out
+                    // here as everywhere else: an earlier Komet sent them, named by concepts this
+                    // store leaves out, and taken in they stand in for the patterns this session
+                    // seeds, so every journal fails to open.
+                    List<dev.ikm.tinkar.schema.TinkarMsg> listed = response.getEntitiesList().stream()
+                            .filter(msg -> !isScaffoldingPattern(msg))
+                            .toList();
+                    store(listed, false);
+                    for (dev.ikm.tinkar.schema.TinkarMsg msg : listed) {
                         if (msg.hasPatternChronology()) {
                             serverPatternNids.add(Nid.narrowChecked(nidForUuids(
                                     SchemaIds.toPublicId(msg.getPatternChronology().getPublicId()).asUuidArray())));
@@ -580,6 +587,14 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                 LOG.warn("Could not list the server's patterns: {}", e.getMessage());
             }
         }
+    }
+
+    /** Whether a listed message is a server copy of one of Komet's own patterns, which is left out. */
+    private boolean isScaffoldingPattern(dev.ikm.tinkar.schema.TinkarMsg msg) {
+        return msg.hasPatternChronology()
+                && ClientLocalScaffolding.isPattern(
+                        SchemaIds.toPublicId(msg.getPatternChronology().getPublicId()).asUuidArray())
+                && leaveOut();
     }
 
     /** Most members one ListPatternMembers call returns; larger pages take several calls. */
