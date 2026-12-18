@@ -94,6 +94,15 @@ public class GrpcSearchClient implements AutoCloseable {
                 .register(new io.grpc.internal.PickFirstLoadBalancerProvider());
     }
 
+    /**
+     * The largest reply this client accepts. gRPC's default is 4 MB, and a concept with a very wide
+     * hierarchy outgrows it: Observable Entity's one inferred navigation version lists 36,529
+     * children, and its getEntityByPublicId reply came to 4,384,171 bytes, so Komet rejected it and
+     * the concept never loaded. 64 MB leaves room for wider ones; the service already accepts
+     * up to 512 MB inbound (grpc.server.max-inbound-message-size).
+     */
+    static final int MAX_INBOUND_MESSAGE_BYTES = 64 * 1024 * 1024;
+
     private GrpcSearchClient(String host, int port, GrpcTlsConfig tls) {
         registerDefaultProviders();
         // NettyChannelBuilder directly, not ManagedChannelBuilder.forAddress(): the latter
@@ -110,7 +119,8 @@ public class GrpcSearchClient implements AutoCloseable {
                 // (grpc.server.permit-keep-alive-time), or it answers with GOAWAY.
                 .keepAliveTime(60, TimeUnit.SECONDS)
                 .keepAliveTimeout(20, TimeUnit.SECONDS)
-                .keepAliveWithoutCalls(false);
+                .keepAliveWithoutCalls(false)
+                .maxInboundMessageSize(MAX_INBOUND_MESSAGE_BYTES);
         applyTransportSecurity(builder, tls);
         if (tls.authorityOverride() != null) {
             builder.overrideAuthority(tls.authorityOverride());
