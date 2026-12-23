@@ -2,6 +2,7 @@ package dev.ikm.tinkar.provider.grpc;
 
 import dev.ikm.tinkar.fixtures.PrimitiveDataServiceConformance;
 import dev.ikm.tinkar.fixtures.WithKeyValueProvider;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * The provider conformance suite (tinkar-core test-fixtures) against the gRPC provider. Every
@@ -10,12 +11,7 @@ import dev.ikm.tinkar.fixtures.WithKeyValueProvider;
  * provider is pointed at a port nothing listens on, and a fetch for an entity it never stored
  * finds nothing, as it would on a server that does not have it.
  */
+@ExtendWith(NoServer.class)
 @WithKeyValueProvider(controllerClass = GrpcPrimitiveDataService.Controller.class)
 class GrpcConformanceTest extends PrimitiveDataServiceConformance {
-
-    static {
-        // Port 1 refuses at once, so no test waits on a connection, and none reaches a real server.
-        System.setProperty("komet.grpc.host", "localhost");
-        System.setProperty("komet.grpc.port", "1");
-    }
 }

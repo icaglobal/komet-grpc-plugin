@@ -15,6 +15,7 @@
  */
 package dev.ikm.tinkar.provider.grpc;
 
+import dev.ikm.tinkar.entity.changeset.SchemaIds;
 import dev.ikm.tinkar.schema.PublicId;
 import dev.ikm.tinkar.schema.TinkarMsg;
 import dev.ikm.tinkar.service.proto.CommitEntitiesRequest;
@@ -25,6 +26,9 @@ import dev.ikm.tinkar.service.proto.TinkarConceptIdRequest;
 import dev.ikm.tinkar.service.proto.TinkarConceptSearchWithSortRequest;
 import dev.ikm.tinkar.service.proto.TinkarConceptSearchWithSortResponse;
 import dev.ikm.tinkar.service.proto.TinkarConceptSemanticsResponse;
+import dev.ikm.tinkar.service.proto.HealthCheckRequest;
+import dev.ikm.tinkar.service.proto.HealthCheckResponse;
+import dev.ikm.tinkar.service.proto.HealthGrpc;
 import dev.ikm.tinkar.service.proto.IkeGraphRAGGrpc;
 import dev.ikm.tinkar.service.proto.IkeKnowledgeGraphGrpc;
 import dev.ikm.tinkar.service.proto.KnowledgeGraphConceptRequest;
@@ -34,6 +38,8 @@ import dev.ikm.tinkar.service.proto.ListPatternsRequest;
 import dev.ikm.tinkar.service.proto.ListPatternsResponse;
 import dev.ikm.tinkar.service.proto.TinkarSemanticInfoResponse;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
@@ -42,8 +48,11 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * Manages a gRPC channel to a running tinkar-core service and exposes
@@ -69,6 +78,15 @@ public class GrpcSearchClient implements AutoCloseable {
     private final IkeGraphRAGGrpc.IkeGraphRAGBlockingStub graphRagStub;
     /** Tier 2: concept and semantic detail. */
     private final IkeKnowledgeGraphGrpc.IkeKnowledgeGraphBlockingStub knowledgeGraphStub;
+    /** Whether the server is answering. Every call reports to it; only background reads ask it. */
+    private final ConnectionBreaker breaker;
+
+    /** Longest a read behind a view waits: there may be thousands, each holding a thread. */
+    private static final long BACKGROUND_READ_SECONDS = 30;
+    /** Longest a read someone asked for waits, a search or opening a concept. */
+    private static final long REQUESTED_READ_SECONDS = 120;
+    /** Longest one question to a server that was away waits, connecting included. */
+    private static final long PROBE_SECONDS = 5;
 
     /**
      * Registers gRPC's default name-resolver and load-balancer providers explicitly.
@@ -128,6 +146,8 @@ public class GrpcSearchClient implements AutoCloseable {
         this.channel = builder.build();
         this.graphRagStub = IkeGraphRAGGrpc.newBlockingStub(channel);
         this.knowledgeGraphStub = IkeKnowledgeGraphGrpc.newBlockingStub(channel);
+        this.breaker = new ConnectionBreaker(this::serverIsServing, GrpcPrimitiveDataService::reconnected,
+                Duration.ofSeconds(1), Duration.ofSeconds(15));
         LOG.info("gRPC client initialised → {}:{} [{}]", host, port, tls.describe());
     }
 
@@ -204,7 +224,102 @@ public class GrpcSearchClient implements AutoCloseable {
         return channel;
     }
 
-    /** Returns {@code true} when the client has been initialised. */
+    /**
+     * Asks the server's health check whether it is serving. A server that has no health check answers
+     * with an error, which shows that it is there; one that says it is not serving is still away.
+     *
+     * <p>Waits for the connection rather than failing at once: gRPC's own wait between connection
+     * attempts grows to two minutes, and is cut short here so a server that is back is noticed.
+     */
+    private boolean serverIsServing() {
+        try {
+            channel.resetConnectBackoff();
+            HealthCheckResponse health = HealthGrpc.newBlockingStub(channel)
+                    .withWaitForReady().withDeadlineAfter(PROBE_SECONDS, TimeUnit.SECONDS)
+                    .check(HealthCheckRequest.getDefaultInstance());
+            return health.getStatus() == HealthCheckResponse.ServingStatus.SERVING;
+        } catch (StatusRuntimeException e) {
+            return !isUnanswered(e) && e.getStatus().getCode() != Status.Code.CANCELLED;
+        } catch (RuntimeException e) {
+            LOG.debug("Could not ask whether the server is back: {}", e.toString());
+            return false;
+        }
+    }
+
+    /** Whether a call failed because the server gave no answer, rather than answering with an error. */
+    private static boolean isUnanswered(StatusRuntimeException e) {
+        return switch (e.getStatus().getCode()) {
+            case UNAVAILABLE, DEADLINE_EXCEEDED -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * The failure as callers outside this plugin can tell it: they cannot see gRPC's classes, which
+     * are shaded into it. A call the server did not answer becomes an {@link UncheckedIOException}.
+     */
+    static RuntimeException forCallers(StatusRuntimeException e) {
+        return isUnanswered(e)
+                ? new UncheckedIOException(new IOException("The server did not answer: " + e.getStatus(), e))
+                : e;
+    }
+
+    /**
+     * Whether a failure may well not happen again if the call is repeated: the server was away or
+     * slow, or the call was cut off. Anything else, a reply over the size limit or one that cannot
+     * be read, would fail the same way next time.
+     */
+    static boolean mayPass(Exception e) {
+        return e instanceof StatusRuntimeException status && switch (status.getStatus().getCode()) {
+            case UNAVAILABLE, DEADLINE_EXCEEDED, CANCELLED, ABORTED, INTERNAL -> true;
+            default -> false;
+        };
+    }
+
+    /** Makes a call, telling the breaker whether the server answered it. */
+    private <T> T call(Supplier<T> call) {
+        try {
+            T response = call.get();
+            breaker.answered();
+            return response;
+        } catch (StatusRuntimeException e) {
+            if (isUnanswered(e)) {
+                breaker.unanswered(e.getStatus().getCode() == Status.Code.UNAVAILABLE);
+            } else if (e.getStatus().getCode() != Status.Code.CANCELLED) {
+                breaker.answered();
+            }
+            throw e;
+        }
+    }
+
+    /** As {@link #call}, but fails at once, without calling, while the server is away. */
+    private <T> T backgroundRead(Supplier<T> call) {
+        if (breaker.isOpen()) {
+            throw Status.UNAVAILABLE.withDescription("not asked: the server is not answering").asRuntimeException();
+        }
+        return call(call);
+    }
+
+    private IkeKnowledgeGraphGrpc.IkeKnowledgeGraphBlockingStub graph(long seconds) {
+        return knowledgeGraphStub.withDeadlineAfter(seconds, TimeUnit.SECONDS);
+    }
+
+    /** Whether the server has stopped answering, so background reads are failing without being sent. */
+    boolean serverIsAway() {
+        return breaker.isOpen();
+    }
+
+    /** Records that the server answered a call made on {@link #channel()} by another client. */
+    void serverAnswered() {
+        breaker.answered();
+    }
+
+    /**
+     * Returns {@code true} when the client has been initialised: Komet is in gRPC mode.
+     *
+     * <p>This says nothing of whether the server is answering. Callers take {@code false} to mean a
+     * local datastore, and the commit forwarder would then drop an edit as already saved.
+     */
     public static boolean isAvailable() {
         return instance != null;
     }
@@ -230,7 +345,8 @@ public class GrpcSearchClient implements AutoCloseable {
                 .setMaxResults(maxResults)
                 .setSortBy(sortBy)
                 .build();
-        return graphRagStub.conceptSearchWithSort(request);
+        return call(() -> graphRagStub.withDeadlineAfter(REQUESTED_READ_SECONDS, TimeUnit.SECONDS)
+                .conceptSearchWithSort(request));
     }
 
     /**
@@ -247,7 +363,7 @@ public class GrpcSearchClient implements AutoCloseable {
         KnowledgeGraphConceptRequest request = KnowledgeGraphConceptRequest.newBuilder()
                 .setPublicId(publicId)
                 .build();
-        return knowledgeGraphStub.loadConceptEntityGraph(request);
+        return call(() -> graph(REQUESTED_READ_SECONDS).loadConceptEntityGraph(request));
     }
 
     /**
@@ -265,7 +381,7 @@ public class GrpcSearchClient implements AutoCloseable {
         KnowledgeGraphConceptRequest request = KnowledgeGraphConceptRequest.newBuilder()
                 .setPublicId(publicId)
                 .build();
-        return knowledgeGraphStub.inspectConcept(request);
+        return call(() -> graph(REQUESTED_READ_SECONDS).inspectConcept(request));
     }
 
     /**
@@ -283,7 +399,7 @@ public class GrpcSearchClient implements AutoCloseable {
         KnowledgeGraphConceptRequest request = KnowledgeGraphConceptRequest.newBuilder()
                 .setPublicId(publicId)
                 .build();
-        return knowledgeGraphStub.getSemanticInfo(request);
+        return call(() -> graph(REQUESTED_READ_SECONDS).getSemanticInfo(request));
     }
 
     /**
@@ -291,7 +407,7 @@ public class GrpcSearchClient implements AutoCloseable {
      * descriptions and stamps.
      */
     public ListPatternsResponse listPatterns() {
-        return knowledgeGraphStub.listPatterns(ListPatternsRequest.getDefaultInstance());
+        return backgroundRead(() -> graph(BACKGROUND_READ_SECONDS).listPatterns(ListPatternsRequest.getDefaultInstance()));
     }
 
     /**
@@ -323,7 +439,8 @@ public class GrpcSearchClient implements AutoCloseable {
         if (referencedComponent != null) {
             request.setReferencedComponentId(referencedComponent);
         }
-        return knowledgeGraphStub.listPatternMembers(request.build());
+        ListPatternMembersRequest built = request.build();
+        return backgroundRead(() -> graph(BACKGROUND_READ_SECONDS).listPatternMembers(built));
     }
 
     /**
@@ -340,7 +457,7 @@ public class GrpcSearchClient implements AutoCloseable {
         KnowledgeGraphConceptRequest request = KnowledgeGraphConceptRequest.newBuilder()
                 .setPublicId(publicId)
                 .build();
-        return knowledgeGraphStub.getEntityByPublicId(request);
+        return backgroundRead(() -> graph(BACKGROUND_READ_SECONDS).getEntityByPublicId(request));
     }
 
     /**
@@ -358,11 +475,14 @@ public class GrpcSearchClient implements AutoCloseable {
                 .addAllEntities(entities)
                 .setTransactionName(transactionName)
                 .build();
-        return knowledgeGraphStub.commitEntities(request);
+        // Always tried, and with no deadline: one that ran out would report as failed an edit the
+        // server may have saved. Keep-alive ends the call if the connection is lost.
+        return call(() -> knowledgeGraphStub.commitEntities(request));
     }
 
     @Override
     public void close() {
+        breaker.close();
         try {
             channel.shutdown().awaitTermination(5, TimeUnit.SECONDS);
             LOG.info("gRPC channel shut down");
