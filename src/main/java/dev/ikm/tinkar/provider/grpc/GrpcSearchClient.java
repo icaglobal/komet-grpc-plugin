@@ -46,6 +46,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -252,6 +253,16 @@ public class GrpcSearchClient implements AutoCloseable {
     }
 
     /**
+     * The failure as callers outside this plugin can tell it: they cannot see gRPC's classes, which
+     * are shaded into it. A call the server did not answer becomes an {@link UncheckedIOException}.
+     */
+    static RuntimeException forCallers(StatusRuntimeException e) {
+        return isUnanswered(e)
+                ? new UncheckedIOException(new IOException("The server did not answer: " + e.getStatus(), e))
+                : e;
+    }
+
+    /**
      * Whether a failure may well not happen again if the call is repeated: the server was away or
      * slow, or the call was cut off. Anything else, a reply over the size limit or one that cannot
      * be read, would fail the same way next time.
@@ -271,7 +282,7 @@ public class GrpcSearchClient implements AutoCloseable {
             return response;
         } catch (StatusRuntimeException e) {
             if (isUnanswered(e)) {
-                breaker.unanswered();
+                breaker.unanswered(e.getStatus().getCode() == Status.Code.UNAVAILABLE);
             } else if (e.getStatus().getCode() != Status.Code.CANCELLED) {
                 breaker.answered();
             }

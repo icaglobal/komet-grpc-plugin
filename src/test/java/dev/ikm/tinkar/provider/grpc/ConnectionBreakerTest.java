@@ -29,7 +29,7 @@ class ConnectionBreakerTest {
 
     private void unanswered(int times) {
         for (int i = 0; i < times; i++) {
-            breaker.unanswered();
+            breaker.unanswered(false);
         }
     }
 
@@ -40,7 +40,7 @@ class ConnectionBreakerTest {
         unanswered(ConnectionBreaker.FAILURES_TO_OPEN - 1);
         assertFalse(breaker.isOpen());
 
-        breaker.unanswered();
+        breaker.unanswered(false);
         assertTrue(breaker.isOpen());
     }
 
@@ -60,6 +60,17 @@ class ConnectionBreakerTest {
         breaker.answered();
 
         assertFalse(breaker.isOpen());
+        assertEquals(0, reconnected.getCount(), "told that the server is back");
+    }
+
+    @Test
+    void aServerThatCouldNotBeReachedOnce_isReportedBack_butASlowAnswerIsNot() {
+        breaker.unanswered(false);
+        breaker.answered();
+        assertEquals(1, reconnected.getCount(), "slow, not away");
+
+        breaker.unanswered(true);
+        breaker.answered();
         assertEquals(0, reconnected.getCount(), "told that the server is back");
     }
 

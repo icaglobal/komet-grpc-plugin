@@ -377,6 +377,22 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         GrpcPrimitiveDataService store = singleton;
         if (store != null) {
             store.forgetFailures();
+            // On a thread of its own: the call that was answered may be a read inside one of the very
+            // caches this clears.
+            Thread.ofVirtual().name("grpc-reconnected").start(GrpcPrimitiveDataService::tellViewsToReadAgain);
+        }
+    }
+
+    /**
+     * Tells every calculator and open view that anything may have changed, as the end of a data load
+     * does. What was read while the server was away came back empty, and is kept as such: a concept
+     * whose children could not be read shows as having none.
+     */
+    private static void tellViewsToReadAgain() {
+        try {
+            EntityService.get().dispatch((long) Nid.NONE);
+        } catch (RuntimeException e) {
+            LOG.warn("Could not tell open views that the server is back: {}", e.toString());
         }
     }
 
@@ -442,7 +458,8 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
 
             byte[] result = nidComponentMap.get(Nid.narrowChecked(nid));
             if (result == null) {
-                LOG.warn("gRPC fallback: entity returned but not stored in nidComponentMap for nid {}", nid);
+                // Komet's own scaffolding, mostly: the server's copy of it is left out on purpose.
+                LOG.debug("gRPC fallback: entity returned but not stored in nidComponentMap for nid {}", nid);
                 notFoundNids.add(Nid.narrowChecked(nid));
             }
             myFuture.complete(result);

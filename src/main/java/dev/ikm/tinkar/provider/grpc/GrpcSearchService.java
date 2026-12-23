@@ -33,6 +33,7 @@ import dev.ikm.tinkar.common.service.SearchService;
 import dev.ikm.tinkar.schema.PublicId;
 import dev.ikm.tinkar.service.proto.SearchSortOption;
 import dev.ikm.tinkar.service.proto.TinkarConceptEntityResponse;
+import dev.ikm.tinkar.service.proto.TinkarConceptSearchWithSortResponse;
 import dev.ikm.tinkar.service.proto.TinkarConceptSemanticInfo;
 import dev.ikm.tinkar.service.proto.TinkarConceptSemanticsResponse;
 import dev.ikm.tinkar.service.proto.TinkarSemanticInfoResponse;
@@ -115,7 +116,7 @@ public class GrpcSearchService implements SearchService, RemoteConceptSearchServ
     @Override
     public List<GroupedResult> searchGrouped(String query, int maxResults, SortOption sortOption) {
         SearchSortOption protoSort = toProtoSort(sortOption);
-        var response = GrpcSearchClient.get().conceptSearchWithSort(query, maxResults, protoSort);
+        var response = search(query, maxResults, protoSort);
         return response.getGroupedResultsList().stream()
                 .map(g -> new GroupedResult(
                         uuidTexts(g.getPublicId()),
@@ -132,6 +133,15 @@ public class GrpcSearchService implements SearchService, RemoteConceptSearchServ
                 .toList();
     }
 
+    /** @throws java.io.UncheckedIOException when the server does not answer */
+    private static TinkarConceptSearchWithSortResponse search(String query, int maxResults, SearchSortOption sort) {
+        try {
+            return GrpcSearchClient.get().conceptSearchWithSort(query, maxResults, sort);
+        } catch (StatusRuntimeException e) {
+            throw GrpcSearchClient.forCallers(e);
+        }
+    }
+
     /** A wire public id's UUIDs as text, as the plugin's results carry them; empty when it has none. */
     private static List<String> uuidTexts(PublicId publicId) {
         return SchemaIds.hasUuids(publicId)
@@ -145,7 +155,7 @@ public class GrpcSearchService implements SearchService, RemoteConceptSearchServ
     @Override
     public List<SemanticResult> searchFlat(String query, int maxResults, SortOption sortOption) {
         SearchSortOption protoSort = toProtoSort(sortOption);
-        var response = GrpcSearchClient.get().conceptSearchWithSort(query, maxResults, protoSort);
+        var response = search(query, maxResults, protoSort);
         return response.getResultsList().stream()
                 .map(r -> new SemanticResult(
                         uuidTexts(r.getPublicId()),

@@ -1,30 +1,40 @@
 package dev.ikm.tinkar.provider.grpc;
 
+import dev.ikm.tinkar.common.id.Nid;
 import dev.ikm.tinkar.common.id.PublicId;
 import dev.ikm.tinkar.common.id.PublicIds;
+import dev.ikm.tinkar.common.service.RemoteConceptSearchService.SortOption;
 import dev.ikm.tinkar.common.util.broadcast.CommitBroadcaster;
 import dev.ikm.tinkar.entity.ConceptRecord;
 import dev.ikm.tinkar.entity.EntityHandle;
+import dev.ikm.tinkar.entity.EntityService;
 import dev.ikm.tinkar.entity.SemanticRecord;
 import dev.ikm.tinkar.entity.StampRecord;
 import dev.ikm.tinkar.entity.changeset.SchemaIds;
+import dev.ikm.tinkar.common.flow.FlowSubscriber;
 import dev.ikm.tinkar.fixtures.WithKeyValueProvider;
 import dev.ikm.tinkar.service.proto.RunReasonerResult;
 import dev.ikm.tinkar.terms.KernelConcept;
 import dev.ikm.tinkar.terms.KernelPattern;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -130,6 +140,34 @@ class GrpcFetchFailuresTest {
         }
         assertFalse(GrpcSearchClient.get().serverIsAway(), "noticed with no call from the store");
         assertNotNull(store.getBytes(concept.nid()));
+    }
+
+    @Test
+    void whenTheServerIsBack_viewsAreToldToReadAgain() throws InterruptedException {
+        CountDownLatch told = new CountDownLatch(1);
+        FlowSubscriber<Long> view = new FlowSubscriber<>(nid -> {
+            if (Nid.isNone(nid)) {
+                told.countDown();
+            }
+        });
+        EntityService.get().addSubscriberWithWeakReference(view);
+        ConceptRecord concept = servedConcept();
+        LocalServer.failNext(concept.publicId(), Status.UNAVAILABLE);
+
+        assertNull(store.getBytes(concept.nid()));
+        assertEquals(1, told.getCount(), "not while it is away");
+        assertNotNull(store.getBytes(concept.nid()));
+        assertTrue(told.await(5, TimeUnit.SECONDS));
+        EntityService.get().removeSubscriber(view);
+    }
+
+    @Test
+    void aSearchTheServerDoesNotAnswer_failsInAWayKometCanTell() {
+        // The fake server has no search service, which is an answer; an unreachable one is not.
+        assertInstanceOf(UncheckedIOException.class,
+                GrpcSearchClient.forCallers(Status.UNAVAILABLE.asRuntimeException()));
+        assertInstanceOf(StatusRuntimeException.class, assertThrows(RuntimeException.class,
+                () -> GrpcSearchService.get().searchGrouped("lung", 10, SortOption.TOP_COMPONENT)));
     }
 
     @Test

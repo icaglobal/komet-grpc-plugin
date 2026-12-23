@@ -46,6 +46,8 @@ final class ConnectionBreaker {
     private final Duration longestWait;
 
     private int unanswered;
+    /** Whether a call found no server since the last answer, so something shown may lack what it asked for. */
+    private boolean unreachable;
     private boolean closedForGood;
     private Thread prober;
     /** Written under this object's lock; read without it, since every background read asks. */
@@ -53,7 +55,8 @@ final class ConnectionBreaker {
 
     /**
      * @param probe       asks the server anything; whether it answered
-     * @param onReconnect run when the server answers again after the breaker opened
+     * @param onReconnect run when the server answers again after the breaker opened, or after any
+     *                    call that could not reach it
      * @param firstWait   how long after opening the server is first asked
      * @param longestWait the wait doubles after each unanswered probe, up to this
      */
@@ -71,23 +74,35 @@ final class ConnectionBreaker {
 
     /** Records that the server answered a call, whatever the answer. */
     void answered() {
+        boolean wasOpen;
         synchronized (this) {
             unanswered = 0;
-            if (!open) {
+            if (!open && !unreachable) {
                 return;
             }
+            wasOpen = open;
             open = false;
+            unreachable = false;
             if (prober != null && prober != Thread.currentThread()) {
                 prober.interrupt();
             }
             prober = null;
         }
-        LOG.info("The server is answering again");
+        if (wasOpen) {
+            LOG.info("The server is answering again");
+        }
         onReconnect.run();
     }
 
-    /** Records that a call got no answer from the server. */
-    synchronized void unanswered() {
+    /**
+     * Records that a call got no answer from the server.
+     *
+     * @param couldNotReach whether the server could not be reached, rather than being slow. One read
+     *                      that is always slow must not count as an outage that ends each time
+     *                      another call is answered.
+     */
+    synchronized void unanswered(boolean couldNotReach) {
+        unreachable |= couldNotReach;
         if (open || closedForGood || ++unanswered < FAILURES_TO_OPEN) {
             return;
         }
