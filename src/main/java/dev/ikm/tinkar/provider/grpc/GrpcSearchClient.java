@@ -26,6 +26,9 @@ import dev.ikm.tinkar.service.proto.TinkarConceptIdRequest;
 import dev.ikm.tinkar.service.proto.TinkarConceptSearchWithSortRequest;
 import dev.ikm.tinkar.service.proto.TinkarConceptSearchWithSortResponse;
 import dev.ikm.tinkar.service.proto.TinkarConceptSemanticsResponse;
+import dev.ikm.tinkar.service.proto.HealthCheckRequest;
+import dev.ikm.tinkar.service.proto.HealthCheckResponse;
+import dev.ikm.tinkar.service.proto.HealthGrpc;
 import dev.ikm.tinkar.service.proto.IkeGraphRAGGrpc;
 import dev.ikm.tinkar.service.proto.IkeKnowledgeGraphGrpc;
 import dev.ikm.tinkar.service.proto.KnowledgeGraphConceptRequest;
@@ -34,7 +37,6 @@ import dev.ikm.tinkar.service.proto.ListPatternMembersResponse;
 import dev.ikm.tinkar.service.proto.ListPatternsRequest;
 import dev.ikm.tinkar.service.proto.ListPatternsResponse;
 import dev.ikm.tinkar.service.proto.TinkarSemanticInfoResponse;
-import dev.ikm.tinkar.terms.KernelConcept;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -144,8 +146,8 @@ public class GrpcSearchClient implements AutoCloseable {
         this.channel = builder.build();
         this.graphRagStub = IkeGraphRAGGrpc.newBlockingStub(channel);
         this.knowledgeGraphStub = IkeKnowledgeGraphGrpc.newBlockingStub(channel);
-        this.breaker = new ConnectionBreaker(this::serverAnswers, GrpcPrimitiveDataService::reconnected,
-                Duration.ofSeconds(1), Duration.ofSeconds(60));
+        this.breaker = new ConnectionBreaker(this::serverIsServing, GrpcPrimitiveDataService::reconnected,
+                Duration.ofSeconds(1), Duration.ofSeconds(15));
         LOG.info("gRPC client initialised → {}:{} [{}]", host, port, tls.describe());
     }
 
@@ -223,19 +225,19 @@ public class GrpcSearchClient implements AutoCloseable {
     }
 
     /**
-     * Asks the server for one small concept. Any answer will do, an error included.
+     * Asks the server's health check whether it is serving. A server that has no health check answers
+     * with an error, which shows that it is there; one that says it is not serving is still away.
      *
      * <p>Waits for the connection rather than failing at once: gRPC's own wait between connection
      * attempts grows to two minutes, and is cut short here so a server that is back is noticed.
      */
-    private boolean serverAnswers() {
+    private boolean serverIsServing() {
         try {
             channel.resetConnectBackoff();
-            knowledgeGraphStub.withWaitForReady().withDeadlineAfter(PROBE_SECONDS, TimeUnit.SECONDS)
-                    .getEntityByPublicId(KnowledgeGraphConceptRequest.newBuilder()
-                            .setPublicId(SchemaIds.toSchema(KernelConcept.USER.publicId().asUuidArray()))
-                            .build());
-            return true;
+            HealthCheckResponse health = HealthGrpc.newBlockingStub(channel)
+                    .withWaitForReady().withDeadlineAfter(PROBE_SECONDS, TimeUnit.SECONDS)
+                    .check(HealthCheckRequest.getDefaultInstance());
+            return health.getStatus() == HealthCheckResponse.ServingStatus.SERVING;
         } catch (StatusRuntimeException e) {
             return !isUnanswered(e) && e.getStatus().getCode() != Status.Code.CANCELLED;
         } catch (RuntimeException e) {

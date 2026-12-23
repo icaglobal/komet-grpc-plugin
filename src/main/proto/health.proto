@@ -1,0 +1,31 @@
+// The standard gRPC health check (https://github.com/grpc/grpc/blob/master/doc/health-checking.md),
+// which tinkar-service answers on its gRPC port. The package and the names are the protocol's: they
+// must not change. Kept here rather than taken from grpc-services, whose other services and their
+// dependencies would have to be shaded into this plugin with it. Its Watch call is not used, so it
+// is left out.
+syntax = "proto3";
+
+package grpc.health.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "HealthProto";
+option java_package = "dev.ikm.tinkar.service.proto";
+
+message HealthCheckRequest {
+  // Empty asks about the server as a whole.
+  string service = 1;
+}
+
+message HealthCheckResponse {
+  enum ServingStatus {
+    UNKNOWN = 0;
+    SERVING = 1;
+    NOT_SERVING = 2;
+    SERVICE_UNKNOWN = 3;
+  }
+  ServingStatus status = 1;
+}
+
+service Health {
+  rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+}

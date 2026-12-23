@@ -13,6 +13,7 @@ import dev.ikm.tinkar.entity.StampRecord;
 import dev.ikm.tinkar.entity.changeset.SchemaIds;
 import dev.ikm.tinkar.common.flow.FlowSubscriber;
 import dev.ikm.tinkar.fixtures.WithKeyValueProvider;
+import dev.ikm.tinkar.service.proto.HealthCheckResponse.ServingStatus;
 import dev.ikm.tinkar.service.proto.RunReasonerResult;
 import dev.ikm.tinkar.terms.KernelConcept;
 import dev.ikm.tinkar.terms.KernelPattern;
@@ -28,6 +29,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -55,6 +57,7 @@ class GrpcFetchFailuresTest {
     @BeforeEach
     void serverAnswers() {
         LocalServer.everyCallFails = null;
+        LocalServer.health = ServingStatus.SERVING;
         LocalServer.COMMITS.clear();
         GrpcSearchClient.get().serverAnswered();
         first = LocalServer.stamp(1_767_225_600_777L);
@@ -140,6 +143,30 @@ class GrpcFetchFailuresTest {
         }
         assertFalse(GrpcSearchClient.get().serverIsAway(), "noticed with no call from the store");
         assertNotNull(store.getBytes(concept.nid()));
+    }
+
+    @Test
+    void aServerThatIsThereButNotServing_isStillAway() throws InterruptedException {
+        LocalServer.health = ServingStatus.NOT_SERVING;
+        LocalServer.everyCallFails = Status.UNAVAILABLE;
+        for (int i = 0; i < ConnectionBreaker.FAILURES_TO_OPEN; i++) {
+            store.getBytes(servedConcept().nid());
+        }
+        LocalServer.everyCallFails = null;
+        int before = LocalServer.HEALTH_CHECKS.get();
+        awaitTrue(() -> LocalServer.HEALTH_CHECKS.get() >= before + 2);
+        assertTrue(GrpcSearchClient.get().serverIsAway(), "it answered, but not that it is serving");
+
+        LocalServer.health = ServingStatus.SERVING;
+        awaitTrue(() -> !GrpcSearchClient.get().serverIsAway());
+    }
+
+    private static void awaitTrue(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + 20_000_000_000L;
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() < deadline, "waited too long");
+            Thread.sleep(20);
+        }
     }
 
     @Test

@@ -19,6 +19,10 @@ import dev.ikm.tinkar.entity.transform.EntityToTinkarSchemaTransformer;
 import dev.ikm.tinkar.schema.TinkarMsg;
 import dev.ikm.tinkar.service.proto.CommitEntitiesRequest;
 import dev.ikm.tinkar.service.proto.CommitEntitiesResponse;
+import dev.ikm.tinkar.service.proto.HealthCheckRequest;
+import dev.ikm.tinkar.service.proto.HealthCheckResponse;
+import dev.ikm.tinkar.service.proto.HealthCheckResponse.ServingStatus;
+import dev.ikm.tinkar.service.proto.HealthGrpc;
 import dev.ikm.tinkar.service.proto.IkeAdminGrpc;
 import dev.ikm.tinkar.service.proto.IkeKnowledgeGraphGrpc;
 import dev.ikm.tinkar.service.proto.KnowledgeGraphConceptRequest;
@@ -62,6 +66,9 @@ class LocalServer implements BeforeAllCallback {
     static final Map<UUID, List<Status>> FAILURES = new ConcurrentHashMap<>();
     /** Every call fails with this while set. */
     static volatile Status everyCallFails;
+    /** What the health check answers, when calls do not fail. */
+    static volatile ServingStatus health = ServingStatus.SERVING;
+    static final AtomicInteger HEALTH_CHECKS = new AtomicInteger();
     /** Calls received for a component: its own, and for its members of a pattern. */
     static final Map<UUID, AtomicInteger> CALLS = new ConcurrentHashMap<>();
     static final List<String> COMMITS = new CopyOnWriteArrayList<>();
@@ -78,6 +85,7 @@ class LocalServer implements BeforeAllCallback {
         Server server = NettyServerBuilder.forAddress(new InetSocketAddress("localhost", 0))
                 .addService(new Graph())
                 .addService(new Admin())
+                .addService(new Health())
                 .build()
                 .start();
         System.setProperty("komet.grpc.host", "localhost");
@@ -191,6 +199,19 @@ class LocalServer implements BeforeAllCallback {
                 return;
             }
             reply.onNext(CommitEntitiesResponse.newBuilder().setSuccess(true).build());
+            reply.onCompleted();
+        }
+    }
+
+    private static final class Health extends HealthGrpc.HealthImplBase {
+        @Override
+        public void check(HealthCheckRequest request, StreamObserver<HealthCheckResponse> reply) {
+            HEALTH_CHECKS.incrementAndGet();
+            if (everyCallFails != null) {
+                reply.onError(everyCallFails.asRuntimeException());
+                return;
+            }
+            reply.onNext(HealthCheckResponse.newBuilder().setStatus(health).build());
             reply.onCompleted();
         }
     }
