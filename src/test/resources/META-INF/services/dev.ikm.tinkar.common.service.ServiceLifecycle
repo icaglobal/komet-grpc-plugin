@@ -1,1 +1,2 @@
 dev.ikm.tinkar.provider.grpc.GrpcPrimitiveDataService$Controller
+dev.ikm.tinkar.provider.grpc.GrpcSearchService$Controller

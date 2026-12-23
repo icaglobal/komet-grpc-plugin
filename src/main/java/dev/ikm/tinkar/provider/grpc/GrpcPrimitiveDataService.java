@@ -101,6 +101,10 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
     // NIDs for which the server returned no entity — skip future gRPC retries (negative cache)
     private final ConcurrentHashSet<Integer> notFoundNids = new ConcurrentHashSet<>();
 
+    // NIDs whose fetch failed in a way that would fail again, a reply too large to accept say:
+    // not asked again until the server reconnects or is known to have changed them
+    private final ConcurrentHashSet<Integer> failedNids = new ConcurrentHashSet<>();
+
     // NIDs whose descriptions and navigation semantics have been asked of the server
     private final ConcurrentHashSet<Integer> semanticsFetched = new ConcurrentHashSet<>();
 
@@ -261,17 +265,14 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         }
         // An import may have brought new patterns and members: ask again when next needed.
         patternsListed = false;
+        patternListingFails = false;
+        failedNids.clear();
         membersAsked.clear();
-        TinkarSchemaToEntityTransformer transformer = TinkarSchemaToEntityTransformer.getInstance();
+        // Whatever changed them was done by the server, so it is there to ask.
+        GrpcSearchClient.get().serverAnswered();
         int refreshed = 0;
         for (List<UUID> uuids : components) {
-            Integer nid = null;
-            for (UUID uuid : uuids) {
-                nid = uuidNidMap.get(uuid);
-                if (nid != null) {
-                    break;
-                }
-            }
+            Integer nid = nidIfKnown(uuids);
             if (nid == null) {
                 continue;
             }
@@ -285,24 +286,117 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                 if (!response.getSuccess()) {
                     continue;
                 }
-                // A server says nothing of how its vertex identities were minted, so they are
-                // correlated as they arrive, not kept (IKE-Network/ike-issues#1310).
-                java.util.Map<UUID, UUID[]> refersTo = refersTo(response.getEntitiesList());
-                for (dev.ikm.tinkar.schema.TinkarMsg msg : response.getEntitiesList()) {
-                    if (notTheServersToGive(msg, refersTo)) {
-                        continue;
-                    }
-                    transformer.transform(msg,
-                            entity -> EntityService.get().putEntity(entity, DataActivity.LOADING_UNDERIVED_CHANGE_SET),
-                            stamp -> EntityService.get().putEntity(stamp, DataActivity.LOADING_UNDERIVED_CHANGE_SET));
-                }
+                replace(response.getEntitiesList());
                 refreshed++;
             } catch (RuntimeException e) {
-                LOG.warn("Could not refresh {} from the server: {}", uuids, e.getMessage());
+                reportFailure("Could not refresh " + uuids + " from the server", e);
             }
         }
         LOG.info("Refreshed {} locally held component(s) from the server", refreshed);
         return refreshed;
+    }
+
+    /** The nid this store has given any of {@code uuids}, or null when it has given none. */
+    private Integer nidIfKnown(List<UUID> uuids) {
+        for (UUID uuid : uuids) {
+            Integer nid = uuidNidMap.get(uuid);
+            if (nid != null) {
+                return nid;
+            }
+        }
+        return null;
+    }
+
+    /** Stores entities the server sent through the entity service, so caches and open views are told. */
+    private void replace(List<dev.ikm.tinkar.schema.TinkarMsg> messages) {
+        TinkarSchemaToEntityTransformer transformer = TinkarSchemaToEntityTransformer.getInstance();
+        // A server says nothing of how its vertex identities were minted, so they are
+        // correlated as they arrive, not kept (IKE-Network/ike-issues#1310).
+        java.util.Map<UUID, UUID[]> refersTo = refersTo(messages);
+        for (dev.ikm.tinkar.schema.TinkarMsg msg : messages) {
+            if (notTheServersToGive(msg, refersTo)) {
+                continue;
+            }
+            transformer.transform(msg,
+                    entity -> EntityService.get().putEntity(entity, DataActivity.LOADING_UNDERIVED_CHANGE_SET),
+                    stamp -> EntityService.get().putEntity(stamp, DataActivity.LOADING_UNDERIVED_CHANGE_SET));
+        }
+    }
+
+    /**
+     * Brings this store up to date with a classification the server has just finished.
+     *
+     * <p>Navigation comes with the concept itself. Its inferred axioms do not, and are fetched
+     * separately, but only for a concept they were already looked up for here: any other concept's
+     * are fetched, current, when first needed.
+     *
+     * @param inferredChanges   concepts whose inferred axioms changed
+     * @param navigationChanges concepts whose parents or children changed
+     */
+    void refreshAfterReasoner(List<List<UUID>> inferredChanges, List<List<UUID>> navigationChanges) {
+        if (!GrpcSearchClient.isAvailable()) {
+            return;
+        }
+        long inferredPattern = KernelPattern.EL_PLUS_PLUS_INFERRED_AXIOMS_PATTERN.nid();
+        List<Integer> axiomsLookedUp = new java.util.ArrayList<>();
+        // Before the refresh, which forgets which members were asked for.
+        for (List<UUID> uuids : inferredChanges) {
+            Integer nid = nidIfKnown(uuids);
+            if (nid != null && (semanticsComplete.contains(nid)
+                    || membersAsked.contains(IntsInLong.ints2Long(nid, Nid.narrowChecked(inferredPattern)))
+                    || citesOfPattern(nid, inferredPattern, _ -> { }))) {
+                axiomsLookedUp.add(nid);
+            }
+        }
+        refreshFromServer(navigationChanges);
+
+        dev.ikm.tinkar.schema.PublicId pattern = serverPatternId(inferredPattern);
+        if (pattern == null) {
+            return;
+        }
+        int refreshed = 0;
+        for (int nid : axiomsLookedUp) {
+            try {
+                var response = GrpcSearchClient.get().listPatternMembers(pattern, 0, MEMBERS_PER_CALL, null, schemaIdOf(nid));
+                if (response.getSuccess()) {
+                    replace(response.getEntitiesList());
+                    refreshed++;
+                }
+            } catch (RuntimeException e) {
+                reportFailure("Could not refresh the inferred axioms of nid " + nid, e);
+            }
+        }
+        LOG.info("Refreshed the inferred axioms of {} locally held concept(s) from the server", refreshed);
+    }
+
+    /**
+     * Called when the server answers again after being away. It may have been restarted with a new
+     * version or other data, so what it could not give before is asked for again when next needed.
+     */
+    static void reconnected() {
+        GrpcPrimitiveDataService store = singleton;
+        if (store != null) {
+            store.forgetFailures();
+        }
+    }
+
+    private void forgetFailures() {
+        failedNids.clear();
+        notFoundNids.clear();
+        patternListingFails = false;
+    }
+
+    /**
+     * Logs a failed call: as a warning, unless the server is away. That is reported once, by
+     * {@link ConnectionBreaker}, and not again for each of the thousands of reads behind a view.
+     */
+    private static void reportFailure(String what, Exception e) {
+        GrpcSearchClient client = GrpcSearchClient.get();
+        if (client != null && client.serverIsAway() && GrpcSearchClient.mayPass(e)) {
+            LOG.debug("{}: {}", what, e.getMessage());
+        } else {
+            LOG.warn("{}: {}", what, e.getMessage());
+        }
     }
 
     @Override
@@ -312,7 +406,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
             return bytes;
         }
 
-        if (notFoundNids.contains(Nid.narrowChecked(nid))) {
+        if (notFoundNids.contains(Nid.narrowChecked(nid)) || failedNids.contains(Nid.narrowChecked(nid))) {
             return null;
         }
 
@@ -331,7 +425,8 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                 Thread.currentThread().interrupt();
                 return null;
             } catch (ExecutionException e) {
-                LOG.warn("gRPC fallback failed (via in-flight wait) for nid {}: {}", nid, e.getCause().getMessage());
+                // Reported by the thread that made the call.
+                LOG.debug("gRPC fallback failed (via in-flight wait) for nid {}: {}", nid, e.getCause().getMessage());
                 return null;
             }
         }
@@ -353,7 +448,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
             myFuture.complete(result);
             return result;
         } catch (Exception e) {
-            LOG.warn("gRPC fallback failed for nid {} {}: {}", nid, uuids, e.getMessage());
+            reportFailure("gRPC fallback failed for nid " + nid + " " + uuids, e);
             myFuture.completeExceptionally(e);
             return null;
         } finally {
@@ -365,10 +460,27 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
      * Fetches the entity with the given UUIDs — with its descriptions, navigation semantics and
      * stamps — and stores all of it here.
      *
+     * <p>A failure that may pass leaves nothing behind, so the component is asked for again when
+     * next needed. One that would only repeat is remembered in {@link #failedNids}.
+     *
      * @return false when the server does not have it
      */
     private boolean fetchFromServer(int nid, List<UUID> uuids) {
+        // Marked before the call, not after: storing the reply can look the component up again.
         semanticsFetched.add(nid);
+        try {
+            return fetchAndStore(uuids);
+        } catch (RuntimeException e) {
+            if (GrpcSearchClient.mayPass(e)) {
+                semanticsFetched.remove(nid);
+            } else {
+                failedNids.add(nid);
+            }
+            throw e;
+        }
+    }
+
+    private boolean fetchAndStore(List<UUID> uuids) {
         dev.ikm.tinkar.schema.PublicId protoId = SchemaIds.toSchema(uuids.toArray(UUID[]::new));
         var response = GrpcSearchClient.get().getEntityByPublicId(protoId);
         if (!response.getSuccess() || response.getEntitiesList().isEmpty()) {
@@ -437,7 +549,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         try {
             fetchFromServer(componentNid, uuids);
         } catch (Exception e) {
-            LOG.warn("Failed to fetch the semantics of nid {}: {}", componentNid, e.getMessage());
+            reportFailure("Failed to fetch the semantics of nid " + componentNid, e);
         }
     }
 
@@ -545,6 +657,9 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
     /** Whether every pattern of the server's store has been loaded here. */
     private volatile boolean patternsListed;
 
+    /** Whether listing them failed in a way that would fail again, so it is not tried for every read. */
+    private volatile boolean patternListingFails;
+
     /** The patterns the server listed; any other pattern held here was made here, a window's say. */
     private final ConcurrentHashSet<Integer> serverPatternNids = new ConcurrentHashSet<>();
 
@@ -554,11 +669,11 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
      * an import may have added patterns.
      */
     private void listPatternsFromServer() {
-        if (patternsListed || !GrpcSearchClient.isAvailable()) {
+        if (patternsListed || patternListingFails || !GrpcSearchClient.isAvailable()) {
             return;
         }
         synchronized (this) {
-            if (patternsListed) {
+            if (patternsListed || patternListingFails) {
                 return;
             }
             try {
@@ -584,7 +699,8 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                     LOG.warn("Could not list the server's patterns: {}", response.getErrorMessage());
                 }
             } catch (RuntimeException e) {
-                LOG.warn("Could not list the server's patterns: {}", e.getMessage());
+                patternListingFails = !GrpcSearchClient.mayPass(e);
+                reportFailure("Could not list the server's patterns", e);
             }
         }
     }
@@ -771,7 +887,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
             }
             LOG.warn("Could not count the members of pattern nid {}: {}", patternNid, response.getErrorMessage());
         } catch (RuntimeException e) {
-            LOG.warn("Could not count the members of pattern nid {}: {}", patternNid, e.getMessage());
+            reportFailure("Could not count the members of pattern nid " + patternNid, e);
         }
         return EntityStore.super.countSemanticsOfPattern(patternNid);
     }
@@ -815,7 +931,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                 }
             }
         } catch (RuntimeException e) {
-            LOG.warn("Could not list the members of pattern nid {}: {}", patternNid, e.getMessage());
+            reportFailure("Could not list the members of pattern nid " + patternNid, e);
         }
         return nids.build().toArray();
     }
@@ -921,7 +1037,11 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                 return true;
             }
         } catch (RuntimeException e) {
-            LOG.warn("Could not fetch the members of pattern nid {} for nid {}: {}", patternNid, component, e.getMessage());
+            if (GrpcSearchClient.mayPass(e)) {
+                // Asked again when next needed: not answered is not the same as having none.
+                membersAsked.remove(IntsInLong.ints2Long(component, Nid.narrowChecked(patternNid)));
+            }
+            reportFailure("Could not fetch the members of pattern nid " + patternNid + " for nid " + component, e);
         }
         return false;
     }
@@ -1000,11 +1120,18 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
          * the default view coordinate are already resolvable by the time any window, card, or
          * menu is built. Each concept is fetched independently so one failure (e.g. a dataset
          * missing an optional concept) doesn't block the rest or fail gRPC-mode startup.
+         *
+         * <p>Called once the entity service is running, by {@link GrpcSearchService.Controller}: from
+         * this controller's own phase, before it, every one of them failed. Read through
+         * {@link #getBytes}, which leaves out the server's copies of Komet's own scaffolding.
          */
-        private static void prefetchBootstrapConcepts() {
+        static void prefetchBootstrapConcepts() {
+            GrpcPrimitiveDataService store = GrpcPrimitiveDataService.provider();
+            // Anything read before the entity service was up could not be, but can be now.
+            store.forgetFailures();
             for (EntityFacade concept : BOOTSTRAP_CONCEPTS) {
                 try {
-                    GrpcSearchService.get().loadConceptWithSemantics(concept.publicId().asUuidList().toList());
+                    store.getBytes(store.nidForUuids(concept.publicId().asUuidArray()));
                 } catch (Exception e) {
                     LOG.warn("Failed to prefetch bootstrap concept {}: {}", concept, e.getMessage());
                 }
@@ -1044,7 +1171,6 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                 }
                 LOG.info("Initializing gRPC connection to {}:{} [{}]", host, port, tls.describe());
                 GrpcSearchService.initialize(host, port, tls);
-                prefetchBootstrapConcepts();
             }
         }
 

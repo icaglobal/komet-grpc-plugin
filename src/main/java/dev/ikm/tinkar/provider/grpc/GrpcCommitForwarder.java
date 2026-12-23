@@ -64,6 +64,13 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
     private static final Logger LOG = LoggerFactory.getLogger(GrpcCommitForwarder.class);
 
     /**
+     * The commit narrator's comments (komet-claude-plugin, {@code CommentWriter}), which stay in the
+     * session that wrote them. They are authored by the identity concepts whose seeding is not
+     * forwarded either, and the server rejected them for citing components it does not hold.
+     */
+    private static final String NARRATIONS = "komet-narrator";
+
+    /**
      * Transactions that seed client-local scaffolding and are never forwarded.
      *
      * <p>Each is written at startup by a named seeder — {@code PatternDefinitionSeeder}
@@ -84,7 +91,8 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
      */
     private static final Set<String> CLIENT_LOCAL_TRANSACTIONS = Set.of(
             "Seed pattern-definition patterns",
-            "komet-narrator-identity-seed");
+            "komet-narrator-identity-seed",
+            NARRATIONS);
 
     /** Transaction names already reported as skipped, so the log says it once rather than per commit. */
     private final Set<String> reportedSkips = ConcurrentHashMap.newKeySet();
@@ -130,7 +138,7 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
         if (transactionName != null && CLIENT_LOCAL_TRANSACTIONS.contains(transactionName)) {
             // Logged once per name: silence is the failure mode a deny-list has to guard against.
             if (reportedSkips.add(transactionName)) {
-                LOG.info("Not forwarding '{}' — client-local scaffolding, not a user edit", transactionName);
+                LOG.info("Not forwarding '{}' — it stays in this session, and is not a user edit", transactionName);
             }
             return;
         }

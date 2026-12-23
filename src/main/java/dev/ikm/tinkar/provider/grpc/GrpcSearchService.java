@@ -344,6 +344,9 @@ public class GrpcSearchService implements SearchService, RemoteConceptSearchServ
                                                  dev.ikm.tinkar.common.service.TrackingCallable<?> tracker) {
         GrpcReasonerClient.ReasonerOutcome outcome = GrpcReasonerClient.runReasoner(
                 listener == null ? null : listener::onPhase, tracker);
+        // The run wrote to the server's store, so what this session already holds is out of date.
+        GrpcPrimitiveDataService.provider().refreshAfterReasoner(
+                outcome.conceptsWithInferredChanges(), outcome.conceptsWithNavigationChanges());
         return new RemoteReasonerOutcome(
                 outcome.classifiedConceptCount(),
                 outcome.conceptsWithInferredChanges(),
@@ -443,7 +446,10 @@ public class GrpcSearchService implements SearchService, RemoteConceptSearchServ
 
         @Override
         protected void startProvider(GrpcSearchService provider) {
-            // No-op: the gRPC channel is opened by GrpcPrimitiveDataService.Controller.
+            // The gRPC channel is opened by GrpcPrimitiveDataService.Controller, in DATA_STORAGE. The
+            // well-known concepts are fetched here instead: this phase is the first after the entity
+            // service starts, and what the server sends cannot be read without it.
+            GrpcPrimitiveDataService.Controller.prefetchBootstrapConcepts();
         }
 
         @Override
