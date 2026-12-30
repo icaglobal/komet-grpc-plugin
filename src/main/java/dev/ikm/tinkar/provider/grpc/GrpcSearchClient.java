@@ -247,7 +247,7 @@ public class GrpcSearchClient implements AutoCloseable {
     }
 
     /** Whether a call failed because the server gave no answer, rather than answering with an error. */
-    private static boolean isUnanswered(StatusRuntimeException e) {
+    static boolean isUnanswered(StatusRuntimeException e) {
         return switch (e.getStatus().getCode()) {
             case UNAVAILABLE, DEADLINE_EXCEEDED -> true;
             default -> false;

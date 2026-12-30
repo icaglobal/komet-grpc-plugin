@@ -24,6 +24,7 @@ import dev.ikm.tinkar.service.proto.HealthCheckResponse;
 import dev.ikm.tinkar.service.proto.HealthCheckResponse.ServingStatus;
 import dev.ikm.tinkar.service.proto.HealthGrpc;
 import dev.ikm.tinkar.service.proto.IkeAdminGrpc;
+import dev.ikm.tinkar.service.proto.IkeGraphRAGGrpc;
 import dev.ikm.tinkar.service.proto.IkeKnowledgeGraphGrpc;
 import dev.ikm.tinkar.service.proto.KnowledgeGraphConceptRequest;
 import dev.ikm.tinkar.service.proto.ListPatternMembersRequest;
@@ -34,8 +35,11 @@ import dev.ikm.tinkar.service.proto.RunReasonerEvent;
 import dev.ikm.tinkar.service.proto.RunReasonerRequest;
 import dev.ikm.tinkar.service.proto.RunReasonerResult;
 import dev.ikm.tinkar.service.proto.TinkarConceptEntityResponse;
+import dev.ikm.tinkar.service.proto.TinkarConceptSearchWithSortRequest;
+import dev.ikm.tinkar.service.proto.TinkarConceptSearchWithSortResponse;
 import dev.ikm.tinkar.terms.KernelPattern;
 import dev.ikm.tinkar.terms.PatternFacade;
+import dev.ikm.tinkar.terms.State;
 import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
@@ -53,6 +57,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Predicate;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -72,7 +77,15 @@ class LocalServer implements BeforeAllCallback {
     /** Calls received for a component: its own, and for its members of a pattern. */
     static final Map<UUID, AtomicInteger> CALLS = new ConcurrentHashMap<>();
     static final List<String> COMMITS = new CopyOnWriteArrayList<>();
+    /** The entities of the commits received, in order. */
+    static final List<TinkarMsg> COMMITTED = new CopyOnWriteArrayList<>();
+    /** What the server says is wrong with every commit, or null to accept them. */
+    static volatile String commitRejection;
+    /** The commits {@link #commitRejection} is about: all of them, unless a test says otherwise. */
+    static volatile Predicate<CommitEntitiesRequest> rejects = _ -> true;
     static volatile RunReasonerResult reasonerResult;
+    /** What a search answers, or null to have no search service. */
+    static volatile TinkarConceptSearchWithSortResponse searchReply;
 
     private static final Map<UUID, List<TinkarMsg>> ENTITIES = new ConcurrentHashMap<>();
     private static final Map<List<UUID>, Member> MEMBERS = new ConcurrentHashMap<>();
@@ -84,6 +97,7 @@ class LocalServer implements BeforeAllCallback {
     public void beforeAll(ExtensionContext context) throws IOException {
         Server server = NettyServerBuilder.forAddress(new InetSocketAddress("localhost", 0))
                 .addService(new Graph())
+                .addService(new Search())
                 .addService(new Admin())
                 .addService(new Health())
                 .build()
@@ -164,6 +178,25 @@ class LocalServer implements BeforeAllCallback {
         }
 
         @Override
+        public void loadConceptEntityGraph(KnowledgeGraphConceptRequest request,
+                                           StreamObserver<TinkarConceptEntityResponse> reply) {
+            if (everyCallFails != null) {
+                reply.onError(everyCallFails.asRuntimeException());
+                return;
+            }
+            UUID component = uuid(request.getPublicId());
+            List<TinkarMsg> entities = new ArrayList<>(ENTITIES.getOrDefault(component, List.of()));
+            MEMBERS.forEach((patternAndComponent, member) -> {
+                if (patternAndComponent.getLast().equals(component)) {
+                    entities.addAll(member.entities());
+                }
+            });
+            reply.onNext(TinkarConceptEntityResponse.newBuilder()
+                    .setSuccess(!entities.isEmpty()).addAllEntities(entities).build());
+            reply.onCompleted();
+        }
+
+        @Override
         public void listPatterns(ListPatternsRequest request, StreamObserver<ListPatternsResponse> reply) {
             if (everyCallFails != null) {
                 reply.onError(everyCallFails.asRuntimeException());
@@ -194,12 +227,33 @@ class LocalServer implements BeforeAllCallback {
         @Override
         public void commitEntities(CommitEntitiesRequest request, StreamObserver<CommitEntitiesResponse> reply) {
             COMMITS.add(request.getTransactionName());
+            COMMITTED.addAll(request.getEntitiesList());
             if (everyCallFails != null) {
                 reply.onError(everyCallFails.asRuntimeException());
                 return;
             }
-            reply.onNext(CommitEntitiesResponse.newBuilder().setSuccess(true).build());
+            boolean rejected = commitRejection != null && rejects.test(request);
+            CommitEntitiesResponse.Builder response = CommitEntitiesResponse.newBuilder().setSuccess(!rejected);
+            if (rejected) {
+                response.setErrorMessage(commitRejection);
+            }
+            reply.onNext(response.build());
             reply.onCompleted();
+        }
+    }
+
+    private static final class Search extends IkeGraphRAGGrpc.IkeGraphRAGImplBase {
+        @Override
+        public void conceptSearchWithSort(TinkarConceptSearchWithSortRequest request,
+                                          StreamObserver<TinkarConceptSearchWithSortResponse> reply) {
+            if (everyCallFails != null) {
+                reply.onError(everyCallFails.asRuntimeException());
+            } else if (searchReply == null) {
+                super.conceptSearchWithSort(request, reply);
+            } else {
+                reply.onNext(searchReply);
+                reply.onCompleted();
+            }
         }
     }
 
@@ -232,7 +286,7 @@ class LocalServer implements BeforeAllCallback {
         StampRecord stamp = new StampRecord(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
                 LongLists.immutable.empty(), EntityService.get().nidForStamp(PublicIds.of(uuid)), versions);
         long field = EntityService.get().nidForConcept(PublicIds.of(UUID.randomUUID()));
-        versions.add(new StampVersionRecord(stamp, field, time, field, field, field));
+        versions.add(new StampVersionRecord(stamp, State.ACTIVE.nid(), time, field, field, field));
         versions.build();
         return stamp;
     }
@@ -248,13 +302,17 @@ class LocalServer implements BeforeAllCallback {
     }
 
     static SemanticRecord semantic(PublicId id, PatternFacade pattern, ConceptRecord on, String text, StampRecord... stamps) {
+        return semantic(id, pattern, on.nid(), text, stamps);
+    }
+
+    static SemanticRecord semantic(PublicId id, PatternFacade pattern, long on, Object value, StampRecord... stamps) {
         UUID uuid = uuid(id);
         RecordListBuilder<SemanticVersionRecord> versions = RecordListBuilder.make();
         SemanticRecord semantic = new SemanticRecord(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
                 LongLists.immutable.empty(), EntityService.get().nidForSemantic(pattern.publicId(), id),
-                pattern.nid(), on.nid(), versions);
+                pattern.nid(), on, versions);
         for (StampRecord stamp : stamps) {
-            versions.add(new SemanticVersionRecord(semantic, stamp.nid(), Lists.immutable.of(text)));
+            versions.add(new SemanticVersionRecord(semantic, stamp.nid(), Lists.immutable.of(value)));
         }
         versions.build();
         return semantic;
