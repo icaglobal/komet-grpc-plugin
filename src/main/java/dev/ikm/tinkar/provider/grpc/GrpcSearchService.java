@@ -133,13 +133,27 @@ public class GrpcSearchService implements SearchService, RemoteConceptSearchServ
                 .toList();
     }
 
-    /** @throws java.io.UncheckedIOException when the server does not answer */
-    private static TinkarConceptSearchWithSortResponse search(String query, int maxResults, SearchSortOption sort) {
+    /**
+     * Has the server search.
+     *
+     * @throws java.io.UncheckedIOException when the server does not answer
+     * @throws IllegalStateException        when it answers that the search failed
+     */
+    static TinkarConceptSearchWithSortResponse search(String query, int maxResults, SearchSortOption sort) {
+        TinkarConceptSearchWithSortResponse response;
         try {
-            return GrpcSearchClient.get().conceptSearchWithSort(query, maxResults, sort);
+            response = GrpcSearchClient.get().conceptSearchWithSort(query, maxResults, sort);
         } catch (StatusRuntimeException e) {
-            throw GrpcSearchClient.forCallers(e);
+            if (GrpcSearchClient.isUnanswered(e)) {
+                throw GrpcSearchClient.forCallers(e);
+            }
+            throw new IllegalStateException(ServerReasons.forUser(e), e);
         }
+        if (!response.getSuccess()) {
+            LOG.error("The server failed to search for '{}': {}", query, response.getErrorMessage());
+            throw new IllegalStateException(ServerReasons.forUser(response.getErrorMessage()));
+        }
+        return response;
     }
 
     /** A wire public id's UUIDs as text, as the plugin's results carry them; empty when it has none. */

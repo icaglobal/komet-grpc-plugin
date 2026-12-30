@@ -161,26 +161,31 @@ public final class GrpcChangesetClient {
 
     /**
      * After a server import, replaces the local store's copies of the components the changeset
-     * carried — the file was ours, so we know exactly which — with the server's merged ones.
+     * carried — the file was ours, so we know exactly which — with the server's merged ones, and
+     * has the semantics of the components it refers to looked up again.
      */
-    private static void refreshLocalCopies(File changeset) {
+    static void refreshLocalCopies(File changeset) {
         if (!(dev.ikm.tinkar.common.service.PrimitiveData.get() instanceof GrpcPrimitiveDataService store)) {
             return;
         }
         java.util.List<java.util.List<java.util.UUID>> components = new java.util.ArrayList<>();
+        // What a semantic in the change set may refer to.
+        java.util.List<java.util.List<java.util.UUID>> referredTo = new java.util.ArrayList<>();
         // A format-3 change set lists its components in a table; its records hold references as
         // sequences into that table and are compressed per entry, so they are not read here. The
         // table names somewhat more than the records written, which only costs a few lookups:
         // refreshFromServer re-fetches only what this store already holds. Components marked
-        // referenced-only are skipped, since the import wrote nothing for them.
+        // referenced-only are skipped, since the import wrote nothing for them. The table does not say
+        // which component a semantic refers to, so any it names may have been given a new one.
         try (java.util.zip.ZipFile zipFile = new java.util.zip.ZipFile(changeset)) {
             if (dev.ikm.tinkar.entity.changeset.ChangeSetFormat.hasComponentTable(zipFile)) {
                 dev.ikm.tinkar.entity.changeset.ComponentTable.forEach(zipFile, component -> {
+                    referredTo.add(java.util.List.of(component.uuids()));
                     if (!component.referencedOnly()) {
                         components.add(java.util.List.of(component.uuids()));
                     }
                 });
-                store.refreshFromServer(components);
+                store.refreshFromServer(components, referredTo);
                 return;
             }
         } catch (IOException | RuntimeException e) {
@@ -204,6 +209,10 @@ public final class GrpcChangesetClient {
                         case STAMP_CHRONOLOGY -> record.getStampChronology().getPublicId();
                         case VALUE_NOT_SET -> null;
                     };
+                    if (record.hasSemanticChronology()) {
+                        referredTo.add(java.util.List.of(dev.ikm.tinkar.entity.changeset.SchemaIds.uuids(
+                                record.getSemanticChronology().getReferencedComponentPublicId())));
+                    }
                     if (id != null) {
                         components.add(id.getUuidsList().stream().map(java.util.UUID::fromString).toList());
                     }
@@ -214,7 +223,7 @@ public final class GrpcChangesetClient {
             LOG.warn("Imported, but could not read {} to refresh local copies: {}", changeset, e.toString());
             return;
         }
-        store.refreshFromServer(components);
+        store.refreshFromServer(components, referredTo);
     }
 
     /** Exports the entities changed between two times into {@code target}. */

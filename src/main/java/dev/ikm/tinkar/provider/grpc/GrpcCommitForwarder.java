@@ -22,12 +22,17 @@ import dev.ikm.tinkar.common.util.broadcast.CommitBroadcaster;
 import dev.ikm.tinkar.entity.Entity;
 import dev.ikm.tinkar.entity.EntityHandle;
 import dev.ikm.tinkar.entity.EntityService;
+import dev.ikm.tinkar.entity.EntityVersion;
 import dev.ikm.tinkar.entity.PatternEntity;
 import dev.ikm.tinkar.entity.SemanticEntity;
 import dev.ikm.tinkar.entity.StampEntity;
+import dev.ikm.tinkar.entity.boundary.EntityBoundaries;
+import dev.ikm.tinkar.entity.boundary.Residence;
 import dev.ikm.tinkar.entity.transform.EntityToTinkarSchemaTransformer;
+import dev.ikm.tinkar.schema.PublicId;
 import dev.ikm.tinkar.schema.TinkarMsg;
 import dev.ikm.tinkar.service.proto.CommitEntitiesResponse;
+import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,6 +59,9 @@ import java.util.function.Consumer;
  *
  * <p>Runs at {@link ServiceLifecyclePhase#CORE_SERVICES}, after {@code DATA_LOAD}, so the
  * initial dataset load is not re-sent to the server as a client edit.
+ *
+ * <p>Data of a local module, saved in a file or not, stays in this session, as the change set writer
+ * keeps it out of the change sets that are exchanged. The user is told once.
  *
  * <p>Inert unless the gRPC client is initialised, so this is harmless when Komet is running
  * against a local datastore and the plugin merely happens to be on the path.
@@ -97,6 +105,11 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
     /** Transaction names already reported as skipped, so the log says it once rather than per commit. */
     private final Set<String> reportedSkips = ConcurrentHashMap.newKeySet();
 
+    /** Stamps of this session whose commit did not reach the server. */
+    private final Set<Long> missingStamps = ConcurrentHashMap.newKeySet();
+    /** Stamps whose versions are never sent: those of local data, and those the server refused. */
+    private final Set<Long> leftOutStamps = ConcurrentHashMap.newKeySet();
+
     private final Consumer<CommitBroadcaster.CommitNotification> listener = this::forward;
 
     /**
@@ -107,6 +120,30 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
     private static boolean sendable(long patternNid, Set<Long> patternsInCommit) {
         return patternsInCommit.contains(patternNid)
                 || GrpcPrimitiveDataService.provider().serverHoldsPattern(patternNid);
+    }
+
+    /**
+     * Where an entity's data belongs: the residence of the module of its latest version, as the change
+     * set writer reads it. The module's parents are fetched from the server if they are not held here.
+     *
+     * <p>A module none of whose parents says otherwise is ubiquitous, and so is one whose parents could
+     * not be fetched, so that a doubt never keeps an edit from the server. A module made in this session
+     * is held here with its parents, so there is no doubt about it.
+     */
+    private static Residence residenceOf(Entity<?> entity) {
+        EntityVersion latest = null;
+        for (EntityVersion version : entity.versions()) {
+            if (latest == null || version.time() >= latest.time()) {
+                latest = version;
+            }
+        }
+        return latest == null ? Residence.UBIQUITOUS : EntityBoundaries.stampResidence(latest.stampNid()).residence();
+    }
+
+    /** Whether a version of any of the entities is written under the stamp. */
+    private static boolean isCited(long stampNid, List<Entity<?>> entities) {
+        return entities.stream().anyMatch(entity -> entity.versions().anySatisfy(
+                version -> version.stampNid() == stampNid));
     }
 
     @Override
@@ -127,7 +164,8 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
      * waiting on. That is deliberate: moving the call off-thread would let a failed remote
      * commit pass unnoticed while the local store still shows the edit as saved — the concept
      * looks written but exists only in this process. A visible pause is the better failure mode
-     * until the editor can surface a proper progress and error state.
+     * until the editor can surface a proper progress and error state. A commit that does not reach
+     * the server is reported to the user by {@link UnsavedCommitAlerts}.
      */
     private void forward(CommitBroadcaster.CommitNotification notification) {
         if (!GrpcSearchClient.isAvailable()) {
@@ -143,21 +181,14 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
             return;
         }
 
+        String name = transactionName == null || transactionName.isBlank()
+                ? "Komet commit " + notification.transactionUuid()
+                : transactionName;
         try {
-            EntityToTinkarSchemaTransformer transformer = EntityToTinkarSchemaTransformer.getInstance();
-            List<TinkarMsg> messages = new ArrayList<>();
-
-            // Stamps first, matching the order the server stores them in: an entity version
-            // cites its stamp, so the stamp has to be resolvable before that entity is read.
-            for (long stampNid : notification.stampNids()) {
-                StampEntity<?> stamp = EntityService.get().getStampFast(stampNid);
-                if (stamp != null) {
-                    messages.add(transformer.transform(stamp));
-                }
-            }
             List<Entity<?>> entities = new ArrayList<>();
             Set<Long> patternsInCommit = new HashSet<>();
             int left = 0;
+            Set<Boolean> keptLocal = new HashSet<>();   // whether each kind held back is saved in a file
             for (long componentNid : notification.componentNids()) {
                 Entity<?> entity = EntityHandle.get(componentNid).orNull();
                 if (entity == null) {
@@ -167,49 +198,181 @@ public class GrpcCommitForwarder implements ServiceLifecycle {
                     left++;
                     continue;
                 }
+                Residence residence = residenceOf(entity);
+                if (residence.local()) {
+                    keptLocal.add(residence.savedInFile());
+                    continue;
+                }
                 if (entity instanceof PatternEntity<?>) {
                     patternsInCommit.add(entity.nid());
                 }
                 entities.add(entity);
             }
-            int entityMessages = 0;
+            if (!keptLocal.isEmpty()) {
+                for (long stampNid : notification.stampNids()) {
+                    if (isLocal(stampNid)) {
+                        leftOutStamps.add(stampNid);
+                    }
+                }
+            }
+            keptLocal.forEach(savedInFile -> UnsavedCommitAlerts.keptLocal(name, savedInFile));
+            List<Entity<?>> sent = new ArrayList<>();
+            boolean unsendable = false;
             for (Entity<?> entity : entities) {
                 if (entity instanceof SemanticEntity<?> semantic && !sendable(semantic.patternNid(), patternsInCommit)) {
+                    unsendable = true;
                     left++;
                     continue;
                 }
-                messages.add(transformer.transform(entity));
-                entityMessages++;
+                sent.add(entity);
             }
             if (left > 0) {
                 LOG.debug("Commit {}: left out {} component(s): Komet's own scaffolding, or semantics of patterns the server does not hold",
                         notification.transactionUuid(), left);
             }
 
-            if (entityMessages == 0) {
+            if (unsendable) {
+                CommitOutcomes.keptInKomet();
+            }
+            if (sent.isEmpty()) {
+                if (unsendable) {
+                    noteMissing(notification);
+                }
                 LOG.debug("Commit {} had no entities to send", notification.transactionUuid());
                 return;
             }
 
-            String name = notification.transactionName() == null || notification.transactionName().isBlank()
-                    ? "Komet commit " + notification.transactionUuid()
-                    : notification.transactionName();
-
-            CommitEntitiesResponse response = GrpcSearchClient.get().commitEntities(messages, name);
+            CommitEntitiesResponse response = send(notification, sent, name);
             if (response.getSuccess()) {
                 // Patterns sent are the server's now; their semantics travel from here on.
                 GrpcPrimitiveDataService store = GrpcPrimitiveDataService.provider();
                 patternsInCommit.forEach(store::serverNowHolds);
                 LOG.info("Committed {} entities to the remote store ({})",
                         response.getEntitiesCommitted(), name);
+                CommitOutcomes.saved();
             } else {
+                noteMissing(notification);
                 LOG.error("Remote store rejected commit '{}': {}", name, response.getErrorMessage());
+                UnsavedCommitAlerts.rejected(name, ServerReasons.forUser(response.getErrorMessage()));
             }
         } catch (Exception e) {
             // Never let a forwarding failure escape into the committing thread: the local
             // commit has already happened and cannot be undone from here.
+            noteMissing(notification);
             LOG.error("Failed to send commit {} to the remote store: {}",
                     notification.transactionUuid(), e.getMessage(), e);
+            if (!(e instanceof StatusRuntimeException status)) {
+                UnsavedCommitAlerts.notSent(name);
+            } else if (GrpcSearchClient.isUnanswered(status)) {
+                UnsavedCommitAlerts.unanswered(name);
+            } else {
+                UnsavedCommitAlerts.rejected(name, ServerReasons.forUser(status));
+            }
+        }
+    }
+
+    /**
+     * Sends the entities, each with all its versions, and the stamps of this commit. A version whose
+     * own commit failed goes with its stamp too, or the server would hold the version without it.
+     *
+     * <p>If that is refused, the commit is sent once more without those earlier versions. When it is
+     * then accepted they were the cause, and are left out from then on: one version the server refuses
+     * must not keep every later edit of its component from being saved.
+     */
+    private CommitEntitiesResponse send(CommitBroadcaster.CommitNotification notification,
+                                        List<Entity<?>> entities, String name) {
+        List<Long> own = new ArrayList<>();
+        for (long stampNid : notification.stampNids()) {
+            if (!leftOutStamps.contains(stampNid) && (!isLocal(stampNid) || isCited(stampNid, entities))) {
+                own.add(stampNid);
+            }
+        }
+        List<Long> earlier = missingStamps.stream()
+                .filter(stampNid -> !own.contains(stampNid) && isCited(stampNid, entities)).toList();
+        CommitEntitiesResponse response;
+        if (earlier.isEmpty()) {
+            response = GrpcSearchClient.get().commitEntities(messages(own, entities, leftOutStamps), name);
+        } else {
+            List<Long> all = new ArrayList<>(earlier);
+            all.addAll(own);
+            try {
+                response = GrpcSearchClient.get().commitEntities(messages(all, entities, leftOutStamps), name);
+            } catch (RuntimeException e) {
+                if (e instanceof StatusRuntimeException status && GrpcSearchClient.isUnanswered(status)) {
+                    throw e;
+                }
+                LOG.warn("Commit '{}' could not be sent with earlier unsaved versions: {}", name, e.toString());
+                response = null;
+            }
+            if (response == null || !response.getSuccess()) {
+                Set<Long> without = new HashSet<>(leftOutStamps);
+                without.addAll(earlier);
+                response = GrpcSearchClient.get().commitEntities(messages(own, entities, without), name);
+                if (response.getSuccess()) {
+                    LOG.warn("Commit '{}' was accepted only without {} earlier unsaved version stamp(s)", name, earlier.size());
+                    leftOutStamps.addAll(earlier);
+                }
+            }
+        }
+        if (response.getSuccess()) {
+            own.forEach(missingStamps::remove);
+            earlier.forEach(missingStamps::remove);
+        }
+        return response;
+    }
+
+    /**
+     * The commit's messages. Stamps first, matching the order the server stores them in: an entity
+     * version cites its stamp, so the stamp has to be resolvable before that entity is read.
+     */
+    private static List<TinkarMsg> messages(List<Long> stampNids, List<Entity<?>> entities, Set<Long> withoutStamps) {
+        EntityToTinkarSchemaTransformer transformer = EntityToTinkarSchemaTransformer.getInstance();
+        List<TinkarMsg> messages = new ArrayList<>();
+        for (long stampNid : stampNids) {
+            StampEntity<?> stamp = EntityService.get().getStampFast(stampNid);
+            if (stamp != null) {
+                messages.add(transformer.transform(stamp));
+            }
+        }
+        for (Entity<?> entity : entities) {
+            List<PublicId> omitted = withoutStamps.stream()
+                    .filter(stampNid -> isCited(stampNid, List.of(entity)))
+                    .map(stampNid -> transformer.transform((Entity<?>) EntityService.get().getStampFast(stampNid))
+                            .getStampChronology().getPublicId())
+                    .toList();
+            TinkarMsg message = transformer.transform(entity);
+            messages.add(omitted.isEmpty() ? message : withoutVersions(message, omitted));
+        }
+        return messages;
+    }
+
+    private static TinkarMsg withoutVersions(TinkarMsg message, List<PublicId> stamps) {
+        TinkarMsg.Builder builder = message.toBuilder();
+        switch (message.getValueCase()) {
+            case CONCEPT_CHRONOLOGY -> builder.getConceptChronologyBuilder().clearConceptVersions()
+                    .addAllConceptVersions(message.getConceptChronology().getConceptVersionsList().stream()
+                            .filter(version -> !stamps.contains(version.getStampChronologyPublicId())).toList());
+            case SEMANTIC_CHRONOLOGY -> builder.getSemanticChronologyBuilder().clearSemanticVersions()
+                    .addAllSemanticVersions(message.getSemanticChronology().getSemanticVersionsList().stream()
+                            .filter(version -> !stamps.contains(version.getStampChronologyPublicId())).toList());
+            case PATTERN_CHRONOLOGY -> builder.getPatternChronologyBuilder().clearPatternVersions()
+                    .addAllPatternVersions(message.getPatternChronology().getPatternVersionsList().stream()
+                            .filter(version -> !stamps.contains(version.getStampChronologyPublicId())).toList());
+            default -> { }
+        }
+        return builder.build();
+    }
+
+    private static boolean isLocal(long stampNid) {
+        return EntityBoundaries.stampResidence(stampNid).residence().local();
+    }
+
+    /** Remembers that the server lacks the commit's stamps, so that a later edit of the same components brings them. */
+    private void noteMissing(CommitBroadcaster.CommitNotification notification) {
+        for (long stampNid : notification.stampNids()) {
+            if (!leftOutStamps.contains(stampNid)) {
+                missingStamps.add(stampNid);
+            }
         }
     }
 }

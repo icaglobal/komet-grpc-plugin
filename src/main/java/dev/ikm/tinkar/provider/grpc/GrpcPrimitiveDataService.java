@@ -46,6 +46,8 @@ import dev.ikm.tinkar.entity.ConceptEntity;
 import dev.ikm.tinkar.entity.PatternEntity;
 import dev.ikm.tinkar.entity.SemanticEntity;
 import dev.ikm.tinkar.entity.StampEntity;
+import dev.ikm.tinkar.entity.boundary.EntityBoundaries;
+import dev.ikm.tinkar.entity.boundary.ModuleResidence;
 import dev.ikm.tinkar.entity.transform.TinkarSchemaToEntityTransformer;
 import dev.ikm.tinkar.terms.EntityFacade;
 import dev.ikm.tinkar.terms.KernelConcept;
@@ -257,9 +259,26 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
      *
      * <p>Goes through the entity service, so caches are invalidated and open views are told.
      *
+     * @param components the components the server changed
      * @return how many components were refreshed
      */
     public int refreshFromServer(Iterable<List<UUID>> components) {
+        return refreshFromServer(components, List.of());
+    }
+
+    /**
+     * As {@link #refreshFromServer(Iterable)}, for a change that may also have given components new
+     * semantics. A component already looked up would otherwise be taken to have only those it had.
+     *
+     * <p>One whose every semantic is held here, an open concept say, has them all loaded again. Any
+     * other is asked about when its semantics are next looked up, and views are told to look.
+     *
+     * @param components     the components the server changed
+     * @param referredTo the components that new semantics may refer to
+     * @return how many components were refreshed
+     */
+    public int refreshFromServer(Iterable<List<UUID>> components, Iterable<List<UUID>> referredTo) {
+        forgetResidences();
         if (!GrpcSearchClient.isAvailable()) {
             return 0;
         }
@@ -270,7 +289,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         membersAsked.clear();
         // Whatever changed them was done by the server, so it is there to ask.
         GrpcSearchClient.get().serverAnswered();
-        int refreshed = 0;
+        java.util.Set<Integer> refreshed = new java.util.HashSet<>();
         for (List<UUID> uuids : components) {
             Integer nid = nidIfKnown(uuids);
             if (nid == null) {
@@ -287,13 +306,56 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                     continue;
                 }
                 replace(response.getEntitiesList());
-                refreshed++;
+                refreshed.add(nid);
             } catch (RuntimeException e) {
                 reportFailure("Could not refresh " + uuids + " from the server", e);
             }
         }
-        LOG.info("Refreshed {} locally held component(s) from the server", refreshed);
-        return refreshed;
+        LOG.info("Refreshed {} locally held component(s) from the server", refreshed.size());
+        expectNewSemantics(referredTo, refreshed);
+        return refreshed.size();
+    }
+
+    /**
+     * Has the semantics of the components looked up again, those this store knows.
+     *
+     * @param refreshed the ones whose descriptions and navigation were just fetched
+     */
+    private void expectNewSemantics(Iterable<List<UUID>> components, java.util.Set<Integer> refreshed) {
+        boolean any = false;
+        for (List<UUID> uuids : components) {
+            Integer nid = nidIfKnown(uuids);
+            if (nid == null || stampNids.contains(nid)) {
+                continue;
+            }
+            any = true;
+            if (semanticsComplete.contains(nid) && reloadWithSemantics(nid)) {
+                continue;
+            }
+            semanticsComplete.remove(nid);
+            mayHaveNewSemantics.add(nid);
+            if (!semanticNids.contains(nid) && !refreshed.contains(nid)) {
+                semanticsToFetchAgain.add(nid);
+            }
+        }
+        if (any) {
+            tellViewsToReadAgain();
+        }
+    }
+
+    /** Loads a component again with every semantic it has; whether the server gave them. */
+    private boolean reloadWithSemantics(int nid) {
+        try {
+            var response = GrpcSearchClient.get().loadConceptEntityGraph(schemaIdOf(nid));
+            if (response.getSuccess()) {
+                replace(response.getEntitiesList());
+                return true;
+            }
+            LOG.warn("Could not reload nid {} from the server: {}", nid, response.getErrorMessage());
+        } catch (RuntimeException e) {
+            reportFailure("Could not reload nid " + nid + " from the server", e);
+        }
+        return false;
     }
 
     /** The nid this store has given any of {@code uuids}, or null when it has given none. */
@@ -377,6 +439,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         GrpcPrimitiveDataService store = singleton;
         if (store != null) {
             store.forgetFailures();
+            forgetResidences();
             // On a thread of its own: the call that was answered may be a read inside one of the very
             // caches this clears.
             Thread.ofVirtual().name("grpc-reconnected").start(GrpcPrimitiveDataService::tellViewsToReadAgain);
@@ -394,6 +457,15 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         } catch (RuntimeException e) {
             LOG.warn("Could not tell open views that the server is back: {}", e.toString());
         }
+    }
+
+    /**
+     * Forgets which modules are local or shared, to be read again when next needed: a module whose
+     * parents could not be fetched, or have since changed on the server, was taken for ubiquitous.
+     */
+    private static void forgetResidences() {
+        ModuleResidence.clear();
+        EntityBoundaries.clear();
     }
 
     private void forgetFailures() {
@@ -548,15 +620,19 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
      * arrives here as a nid and UUIDs and nothing else. Looking up its semantics finds none, so
      * the navigator would show it with no name and no children. Components this store already
      * holds are left alone: the ones loaded with their semantics have them, and semantics and
-     * stamps are not looked up this way.
+     * stamps are not looked up this way. One the server may have given new semantics since is
+     * fetched once more.
      */
     private void fetchSemanticsIfUnseen(int componentNid) {
-        if (semanticsFetched.contains(componentNid)
+        if (!GrpcSearchClient.isAvailable()) {
+            return;
+        }
+        boolean again = semanticsToFetchAgain.remove(componentNid);
+        if (!again && (semanticsFetched.contains(componentNid)
                 || semanticNids.contains(componentNid)
                 || stampNids.contains(componentNid)
                 || nidToCitingComponentsNidMap.containsKey(componentNid)
-                || notFoundNids.contains(componentNid)
-                || !GrpcSearchClient.isAvailable()) {
+                || notFoundNids.contains(componentNid))) {
             return;
         }
         List<UUID> uuids = nidToUuidsMap.get(componentNid);
@@ -566,6 +642,9 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         try {
             fetchFromServer(componentNid, uuids);
         } catch (Exception e) {
+            if (again && GrpcSearchClient.mayPass(e)) {
+                semanticsToFetchAgain.add(componentNid);
+            }
             reportFailure("Failed to fetch the semantics of nid " + componentNid, e);
         }
     }
@@ -619,7 +698,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
         if (!GrpcSearchClient.isAvailable() || query == null || query.isBlank()) {
             return new PrimitiveDataSearchResult[0];
         }
-        var response = GrpcSearchClient.get().conceptSearchWithSort(query, maxResultSize,
+        var response = GrpcSearchService.search(query, maxResultSize,
                 dev.ikm.tinkar.service.proto.SearchSortOption.TOP_COMPONENT);
         java.util.List<PrimitiveDataSearchResult> results = new java.util.ArrayList<>();
         for (var group : response.getGroupedResultsList()) {
@@ -990,6 +1069,12 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                                                         LongProcedure procedure) {
         int component = Nid.narrowChecked(componentNid);
         fetchSemanticsIfUnseen(component);
+        if (mayHaveNewSemantics.contains(component)) {
+            // Those held here may not be all: ask, once, before giving them.
+            fetchMembersForComponentIfUnseen(component, patternNid);
+            citesOfPattern(component, patternNid, procedure);
+            return;
+        }
         if (!citesOfPattern(component, patternNid, procedure)
                 && fetchMembersForComponentIfUnseen(component, patternNid)) {
             citesOfPattern(component, patternNid, procedure);
@@ -1016,6 +1101,12 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
     /** Components whose every semantic has been loaded here, by {@link GrpcSearchService#loadConceptWithSemantics}. */
     private final ConcurrentHashSet<Integer> semanticsComplete = new ConcurrentHashSet<>();
 
+    /** Components a change made on the server may have given semantics that are not held here. */
+    private final ConcurrentHashSet<Integer> mayHaveNewSemantics = new ConcurrentHashSet<>();
+
+    /** Those of them whose descriptions and navigation have not been fetched again yet. */
+    private final ConcurrentHashSet<Integer> semanticsToFetchAgain = new ConcurrentHashSet<>();
+
     /** Component and pattern pairs whose members have been asked of the server, as one long each. */
     private final ConcurrentHashSet<Long> membersAsked = new ConcurrentHashSet<>();
 
@@ -1031,13 +1122,15 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
      * Asks the server, once, for a component's members of a pattern this store holds none of — a
      * concept fetched with its names alone, say, whose membership in a pattern is then looked up.
      * Not asked for a semantic or stamp: those are looked up for every displayed description (its
-     * dialects, for one), and would each become a call. Nor for a component whose every semantic was
+     * dialects, for one), and would each become a call, unless the semantic may have been given new
+     * ones since. Nor for a component whose every semantic was
      * loaded: holding none of the pattern means it has none.
      *
      * @return whether the server sent any
      */
     private boolean fetchMembersForComponentIfUnseen(int component, long patternNid) {
-        if (semanticsComplete.contains(component) || semanticNids.contains(component)
+        if (semanticsComplete.contains(component)
+                || semanticNids.contains(component) && !mayHaveNewSemantics.contains(component)
                 || stampNids.contains(component) || !GrpcSearchClient.isAvailable()
                 || !membersAsked.add(IntsInLong.ints2Long(component, Nid.narrowChecked(patternNid)))) {
             return false;
@@ -1126,6 +1219,10 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
                 KernelPattern.US_DIALECT_PATTERN
         );
 
+        /** The parents that make a module local, saved in a file, or shared. */
+        private static final List<EntityFacade> MODULE_PARENTS = List.of(
+                KernelConcept.LOCAL_MODULE, KernelConcept.FILE_MODULE, KernelConcept.SHARED_MODULE);
+
         private final Map<DataServiceProperty, String> properties = new LinkedHashMap<>();
 
         public Controller() {
@@ -1146,6 +1243,15 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
             GrpcPrimitiveDataService store = GrpcPrimitiveDataService.provider();
             // Anything read before the entity service was up could not be, but can be now.
             store.forgetFailures();
+            // What was remembered of an earlier session's nids means nothing in this one.
+            forgetResidences();
+            UnsavedCommitAlerts.newSession();
+            // A module is local or shared by its parents, which are looked for only once the store knows
+            // the identity of one of these: without it all data is taken for ubiquitous, and sent. The
+            // concepts themselves are not needed, so a server that lacks them makes no difference.
+            for (EntityFacade parent : MODULE_PARENTS) {
+                store.nidForUuids(parent.publicId().asUuidArray());
+            }
             for (EntityFacade concept : BOOTSTRAP_CONCEPTS) {
                 try {
                     store.getBytes(store.nidForUuids(concept.publicId().asUuidArray()));
