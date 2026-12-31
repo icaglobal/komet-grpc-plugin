@@ -108,6 +108,24 @@ final class ConnectionBreaker {
         }
         open = true;
         LOG.warn("The server did not answer {} calls in a row: reads are paused until it answers again", unanswered);
+        startAsking();
+    }
+
+    /**
+     * Has the server asked until it answers, though the breaker may not have opened: the user was told
+     * that it is away, so its return must be noticed whether or not Komet calls it again.
+     */
+    synchronized void watch() {
+        if (!closedForGood) {
+            unreachable = true;
+            startAsking();
+        }
+    }
+
+    private void startAsking() {
+        if (prober != null) {
+            return;
+        }
         prober = new Thread(this::probeUntilAnswered, "grpc-reconnect-probe");
         prober.setDaemon(true);
         prober.start();

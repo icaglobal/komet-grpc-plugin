@@ -28,7 +28,9 @@ import java.util.regex.Pattern;
  */
 final class ServerReasons {
 
-    static final String SERVER_PROBLEM = "There was a problem on the server.";
+    static final String SERVER_PROBLEM = ServiceMessages.SERVICE_PROBLEM;
+    /** The service's own words for the same (tinkar-service, {@code TinkarServiceImpl.SERVER_PROBLEM}). */
+    private static final String SENT_FOR_A_PROBLEM = "There was a problem on the server.";
 
     private static final Pattern INTERNAL = Pattern.compile(
             "(?:^|[^\\w/])~?/[^\\s/]+/"                             // /data/lucene/..., file:///data/...
@@ -46,7 +48,13 @@ final class ServerReasons {
      * @return the same, or a plain sentence in its place
      */
     static String forUser(String reason) {
-        return reason == null || reason.isBlank() || INTERNAL.matcher(reason).find() ? SERVER_PROBLEM : reason.strip();
+        return reason == null || reason.isBlank() || reason.strip().equals(SENT_FOR_A_PROBLEM)
+                || INTERNAL.matcher(reason).find() ? SERVER_PROBLEM : reason.strip();
+    }
+
+    /** Whether trying again may help: the service had a problem, rather than an objection it would repeat. */
+    static boolean mayPass(String reasonForUser) {
+        return SERVER_PROBLEM.equals(reasonForUser);
     }
 
     /**

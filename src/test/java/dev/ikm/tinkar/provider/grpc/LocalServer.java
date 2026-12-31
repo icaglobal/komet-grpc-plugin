@@ -83,6 +83,10 @@ class LocalServer implements BeforeAllCallback {
     static volatile String commitRejection;
     /** The commits {@link #commitRejection} is about: all of them, unless a test says otherwise. */
     static volatile Predicate<CommitEntitiesRequest> rejects = _ -> true;
+    /** Whether commits are saved without their answer arriving. */
+    static volatile boolean commitAnswersAreLost;
+    /** The entities of the commits accepted, in order. */
+    static final List<CommitEntitiesRequest> SAVED = new CopyOnWriteArrayList<>();
     static volatile RunReasonerResult reasonerResult;
     /** What a search answers, or null to have no search service. */
     static volatile TinkarConceptSearchWithSortResponse searchReply;
@@ -233,6 +237,13 @@ class LocalServer implements BeforeAllCallback {
                 return;
             }
             boolean rejected = commitRejection != null && rejects.test(request);
+            if (!rejected) {
+                SAVED.add(request);
+            }
+            if (commitAnswersAreLost) {
+                reply.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
             CommitEntitiesResponse.Builder response = CommitEntitiesResponse.newBuilder().setSuccess(!rejected);
             if (rejected) {
                 response.setErrorMessage(commitRejection);

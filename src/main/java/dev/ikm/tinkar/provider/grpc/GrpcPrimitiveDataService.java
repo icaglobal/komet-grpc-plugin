@@ -1246,6 +1246,7 @@ public class GrpcPrimitiveDataService implements PrimitiveDataService, EntitySto
             // What was remembered of an earlier session's nids means nothing in this one.
             forgetResidences();
             UnsavedCommitAlerts.newSession();
+            OutageNotice.newSession();
             // A module is local or shared by its parents, which are looked for only once the store knows
             // the identity of one of these: without it all data is taken for ubiquitous, and sent. The
             // concepts themselves are not needed, so a server that lacks them makes no difference.
