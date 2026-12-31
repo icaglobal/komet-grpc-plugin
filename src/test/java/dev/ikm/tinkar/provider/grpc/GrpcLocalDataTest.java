@@ -150,7 +150,7 @@ class GrpcLocalDataTest {
         assertEquals(List.of(), LocalServer.COMMITS);
         assertEquals(1, alerts.size());
         assertFalse(alerts.getFirst().isAdvisory(), "an advisory is not shown to the user");
-        assertEquals("Local data isn’t sent to the server", alerts.getFirst().getAlertTitle());
+        assertEquals("Local data isn’t sent to the IKE Service", alerts.getFirst().getAlertTitle());
         assertTrue(alerts.getFirst().getAlertDescription().startsWith("It will be lost when you close Komet.\n\n"),
                 alerts.getFirst().getAlertDescription());
     }

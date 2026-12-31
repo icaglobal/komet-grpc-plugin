@@ -145,6 +145,7 @@ public class GrpcSearchService implements SearchService, RemoteConceptSearchServ
             response = GrpcSearchClient.get().conceptSearchWithSort(query, maxResults, sort);
         } catch (StatusRuntimeException e) {
             if (GrpcSearchClient.isUnanswered(e)) {
+                OutageNotice.userTold();
                 throw GrpcSearchClient.forCallers(e);
             }
             throw new IllegalStateException(ServerReasons.forUser(e), e);

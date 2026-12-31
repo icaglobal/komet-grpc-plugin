@@ -146,8 +146,10 @@ public class GrpcSearchClient implements AutoCloseable {
         this.channel = builder.build();
         this.graphRagStub = IkeGraphRAGGrpc.newBlockingStub(channel);
         this.knowledgeGraphStub = IkeKnowledgeGraphGrpc.newBlockingStub(channel);
-        this.breaker = new ConnectionBreaker(this::serverIsServing, GrpcPrimitiveDataService::reconnected,
-                Duration.ofSeconds(1), Duration.ofSeconds(15));
+        this.breaker = new ConnectionBreaker(this::serverIsServing, () -> {
+            GrpcPrimitiveDataService.reconnected();
+            OutageNotice.reconnected();
+        }, Duration.ofSeconds(1), Duration.ofSeconds(15));
         LOG.info("gRPC client initialised → {}:{} [{}]", host, port, tls.describe());
     }
 
@@ -307,6 +309,11 @@ public class GrpcSearchClient implements AutoCloseable {
     /** Whether the server has stopped answering, so background reads are failing without being sent. */
     boolean serverIsAway() {
         return breaker.isOpen();
+    }
+
+    /** Has the server asked until it answers, since the user was told that it does not. */
+    void watchForReturn() {
+        breaker.watch();
     }
 
     /** Records that the server answered a call made on {@link #channel()} by another client. */

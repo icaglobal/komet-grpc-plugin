@@ -241,13 +241,13 @@ class GrpcFetchFailuresTest {
         String raw = "read past EOF: MemorySegmentIndexInput(path=\"/srv/data/lucene/_3.fdt\")";
         LocalServer.searchReply = TinkarConceptSearchWithSortResponse.newBuilder()
                 .setSuccess(false).setErrorMessage(raw).build();
-        assertEquals("There was a problem on the server.", assertThrows(IllegalStateException.class,
+        assertEquals("The IKE Service had a problem.", assertThrows(IllegalStateException.class,
                 () -> GrpcSearchService.get().searchFlat("lung", 10, SortOption.SEMANTIC)).getMessage());
 
         ConceptRecord concept = heldConcept(LocalServer.concept(newId(), first));
         LocalServer.commitRejection = raw;
         String told = alertsDuring(() -> forward("Edit lung", concept)).getFirst().getAlertDescription();
-        assertTrue(told.endsWith("“Edit lung”: There was a problem on the server."), told);
+        assertEquals("The IKE Service had a problem\n\n“Edit lung”: They will be lost if Komet closes before they are published.", told);
     }
 
     @Test
@@ -452,9 +452,9 @@ class GrpcFetchFailuresTest {
             forward("Edit heart", concept);
         });
 
-        assertEquals(List.of("Change not saved", "Change not saved"), alerts.stream().map(AlertObject::getAlertTitle).toList());
-        assertEquals("The server rejected this change. It will be lost when you close Komet."
-                + "\n\n“Edit lung”: the store is read-only", alerts.getFirst().getAlertDescription());
+        assertEquals(List.of("Changes not saved", "Changes not saved"), alerts.stream().map(AlertObject::getAlertTitle).toList());
+        assertEquals("The IKE Service rejected them"
+                + "\n\n“Edit lung”: the store is read-only\nThey will be lost when Komet closes.", alerts.getFirst().getAlertDescription());
         assertTrue(alerts.get(1).getAlertDescription().contains("“Edit heart”"));
         assertShown(alerts);
     }
@@ -469,9 +469,9 @@ class GrpcFetchFailuresTest {
             forward("Edit heart", concept);
         });
         assertEquals(List.of("“Edit lung”", "“Edit heart”"), alerts.stream()
-                .map(alert -> alert.getAlertDescription().split("\n\n")[1]).toList());
-        assertEquals("Change not saved", alerts.getFirst().getAlertTitle());
-        assertEquals("The server isn’t responding. Your change will be lost when you close Komet.",
+                .map(alert -> alert.getAlertDescription().split("\n\n")[1].split(":")[0]).toList());
+        assertEquals("Changes not saved", alerts.getFirst().getAlertTitle());
+        assertEquals("Unable to reach the IKE Service",
                 alerts.getFirst().getAlertDescription().split("\n\n")[0]);
         assertShown(alerts);
 

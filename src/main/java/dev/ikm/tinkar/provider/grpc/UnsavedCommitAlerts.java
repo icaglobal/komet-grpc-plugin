@@ -28,11 +28,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <p>Alerts go to the root alert stream as {@link AlertCategory#COMMIT} warnings. Komet shows the title
  * and the first paragraph in the journal, and lists all of it under Warnings and Errors: the commit's
- * name and the reason are in the second paragraph, for that list.
+ * name, the reason and that the changes may be lost are in the second paragraph, for that list.
  */
 final class UnsavedCommitAlerts {
-
-    private static final String NOT_SAVED = "Change not saved";
 
     /** Whether the user has been told, in this session, that local data is not sent. */
     private static final AtomicBoolean LOCAL_REPORTED = new AtomicBoolean();
@@ -43,26 +41,28 @@ final class UnsavedCommitAlerts {
     }
 
     /**
-     * Reports a commit the server answered with an error.
+     * Reports a commit the service answered with an error.
      *
      * @param transactionName the commit's name
-     * @param reason          the server's reason, as {@link ServerReasons} gives it
+     * @param reason          the service's reason, as {@link ServerReasons} gives it
      */
     static void rejected(String transactionName, String reason) {
         CommitOutcomes.notSaved();
-        warn(NOT_SAVED, "The server rejected this change. It will be lost when you close Komet.",
-                transactionName, reason);
+        if (ServerReasons.mayPass(reason)) {
+            warn(ServiceMessages.NOT_SAVED, ServiceMessages.FAILED, transactionName, ServiceMessages.LOST_UNLESS_PUBLISHED);
+        } else {
+            warn(ServiceMessages.NOT_SAVED, ServiceMessages.REJECTED, transactionName, reason + "\n" + ServiceMessages.LOST);
+        }
     }
 
     /**
-     * Reports a commit the server did not answer.
+     * Reports a commit the service did not answer.
      *
      * @param transactionName the commit's name
      */
     static void unanswered(String transactionName) {
         CommitOutcomes.notSaved();
-        warn(NOT_SAVED, "The server isn’t responding. Your change will be lost when you close Komet.",
-                transactionName, null);
+        warn(ServiceMessages.NOT_SAVED, ServiceMessages.UNREACHABLE, transactionName, ServiceMessages.LOST_UNLESS_PUBLISHED);
     }
 
     /**
@@ -72,8 +72,7 @@ final class UnsavedCommitAlerts {
      */
     static void notSent(String transactionName) {
         CommitOutcomes.notSaved();
-        warn(NOT_SAVED, "It couldn’t be sent to the server and will be lost when you close Komet.",
-                transactionName, null);
+        warn(ServiceMessages.NOT_SAVED, ServiceMessages.NOT_SENT, transactionName, ServiceMessages.LOST_UNLESS_PUBLISHED);
     }
 
     /**
@@ -88,14 +87,13 @@ final class UnsavedCommitAlerts {
         if (!(savedInFile ? SAVED_IN_FILE_REPORTED : LOCAL_REPORTED).compareAndSet(false, true)) {
             return;
         }
-        warn("Local data isn’t sent to the server", savedInFile
-                ? "Only what’s saved in its file is kept when you close Komet."
-                : "It will be lost when you close Komet.", transactionName, null);
+        warn(ServiceMessages.LOCAL_NOT_SENT,
+                savedInFile ? ServiceMessages.LOCAL_IN_FILE : ServiceMessages.LOCAL_LOST, transactionName, null);
     }
 
-    private static void warn(String title, String message, String transactionName, String reason) {
+    private static void warn(String title, String message, String transactionName, String more) {
         String details = "“" + transactionName + "”"
-                + (reason == null ? "" : ": " + reason);
+                + (more == null ? "" : ": " + more);
         AlertStreams.getRoot().dispatch(new AlertObject(title, message + "\n\n" + details,
                 AlertType.WARNING, AlertCategory.COMMIT));
     }
